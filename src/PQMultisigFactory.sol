@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.28;
+pragma solidity ^0.8.39;
 
 import {ISLHDSAVerifier} from "./interfaces/ISLHDSAVerifier.sol";
 import {IPQMultisigWallet} from "./interfaces/IPQMultisigWallet.sol";

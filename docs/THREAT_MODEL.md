@@ -52,7 +52,7 @@ Continuously asserted across `PQMultisigWalletPOC` and `PQMultisigWalletOptimize
 - `INV-6` (No Duplicate Signer Weight): A single signer can contribute at most weight `1` to any approval, cancel, direct execution, pause, or ERC-1271 check—even with re-randomized SLH-DSA signatures.
 - `INV-7` (No Timelock Bypass): Whenever `executionDelay > 0`, `executeDirect` MUST revert.
 - `INV-8` (Paused Blocks Outflow & ERC-1271): Whenever `paused == true`, external `CALL`/`BATCH_CALL` executions revert and `isValidSignature` returns `0xffffffff`.
-- `INV-9` (POC == Assembly & Solar == Solc Equivalence): Reference vs. Optimized verifiers and POC vs. Optimized wallets maintain identical semantics under both Solar 0.3.1 and `solc 0.8.28 --via-ir`.
+- `INV-9` (POC == Assembly & Solar == Solc Equivalence): Reference vs. Optimized verifiers and POC vs. Optimized wallets maintain identical semantics under both Solar 0.3.1 and `solc 0.8.39 --via-ir`.
 
 ## 3. Threat Matrix
 | Threat | Mitigation |

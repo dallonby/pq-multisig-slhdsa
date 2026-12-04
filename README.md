@@ -2,7 +2,7 @@
 
 A standalone, **zero-ECDSA** post-quantum EVM multisig wallet using **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (Stateless Hash-Based Digital Signature Algorithm, NIST Security Category 1) exclusively for authentication and access control.
 
-Implemented in **two behaviorally identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.28 --via-ir`**, and hardened through a **5-agent adversarial red-team audit** (4 specialist subagents + independent adversarial audit), **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and stateful Foundry invariants:
+Implemented in **two behaviorally identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.39 --via-ir`**, and hardened through a **5-agent adversarial red-team audit** (4 specialist subagents + independent adversarial audit), **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and stateful Foundry invariants:
 
 1. **Clean Solidity POC (Reference Spec)**:
    - `src/poc/SLHDSASha2_128sReference.sol` — textbook, zero-assembly FIPS 205 verifier.
@@ -29,11 +29,11 @@ See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the complete threat matrix 
 ## Quick Start
 
 ```bash
-# 1. Build with Foundry + Solar compiler (default) or Solc 0.8.28 --via-ir
+# 1. Build with Foundry + Solar compiler (default) or Solc 0.8.39 --via-ir
 forge build --sizes
 FOUNDRY_PROFILE=solc forge build --sizes
 
-# 2. Run the complete test suite under BOTH Solar 0.3.1 and Solc 0.8.28 --via-ir
+# 2. Run the complete test suite under BOTH Solar 0.3.1 and Solc 0.8.39 --via-ir
 forge test -vv --gas-limit 1000000000
 FOUNDRY_PROFILE=solc forge test -vv --gas-limit 1000000000
 

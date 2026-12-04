@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.28;
+pragma solidity ^0.8.39;
 
 /// @title ISLHDSAVerifier
 /// @notice Interface for NIST FIPS 205 SLH-DSA-SHA2-128s post-quantum signature verification.

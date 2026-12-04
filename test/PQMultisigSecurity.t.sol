@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.28;
+pragma solidity ^0.8.39;
 
 import {Test, console2} from "forge-std/Test.sol";
 import {stdJson} from "forge-std/StdJson.sol";
@@ -129,7 +129,7 @@ contract MockFastVerifier is ISLHDSAVerifier {
 
 /// @title PQMultisigSecurityTest
 /// @notice End-to-end real FIPS 205 SLH-DSA & adversarial security test suite covering BOTH
-///         `PQMultisigWalletPOC` and `PQMultisigWalletOptimized` (verified under Solar 0.3.1 & Solc 0.8.28).
+///         `PQMultisigWalletPOC` and `PQMultisigWalletOptimized` (verified under Solar 0.3.1 & Solc 0.8.39).
 contract PQMultisigSecurityTest is Test {
     using stdJson for string;
 
