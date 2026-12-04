@@ -5,6 +5,7 @@
 ![Zero ECDSA](https://img.shields.io/badge/ECDSA-Zero%20ecrecover-10b981)
 ![Compilers: Solar 0.3.1 + Solc 0.8.39](https://img.shields.io/badge/Compilers-Solar%200.3.1%20%7C%20Solc%200.8.39-8b5cf6)
 ![YubiKey Hardware-Backed](https://img.shields.io/badge/YubiKey-RAM--Only%20PQ%20Derivation-f59e0b)
+[![Base Mainnet: Verified](https://img.shields.io/badge/Base%20Mainnet-Verified%20on%20Basescan%20%26%20Sourcify-0052ff)](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
 
 A standalone, **zero-ECDSA** post-quantum Ethereum multisig wallet built exclusively on **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (stateless hash-based signatures, formerly SPHINCS+, NIST Category 1 — relying solely on SHA-256).
 
@@ -36,7 +37,7 @@ Both `SLHDSASha2_128sOptimized` and `PQMultisigFactory` are **100% stateless, im
 
 | Network | Chain ID | `SLHDSASha2_128sOptimized` (`VERIFIER`) | `PQMultisigFactory` (`FACTORY`) | Verification |
 |---|---:|---|---|---|
-| **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5) | [Sourcify Exact Match (Verifier)](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Sourcify Exact Match (Factory)](https://repo.sourcify.dev/8453/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5) |
+| **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Basescan Verified** ([Verifier](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Factory](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code)) · **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/8453/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) |
 
 - **Canonical `VERIFIER_CODEHASH` (`solc 0.8.39 --via-ir`)**: `0xdf6137ce4331c57999b1e67172199fa41beb0e4e537c60ea8904829e13d46ac2`
 - **Canonical `FACTORY` codehash (`solc 0.8.39 --via-ir`)**: `0x94ae6a562835dc45282125aa444a13c6ee1da5d2f9ffc728b98c0a1767cfacd5`
