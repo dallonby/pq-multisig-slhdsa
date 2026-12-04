@@ -5,20 +5,18 @@ title = "PQMultisig SLH-DSA Gitleaks Configuration"
 useDefault = true
 
 [allowlist]
-description = "Exclude third-party git submodules and build outputs"
+description = "Exclude third-party forge-std submodule only (never exclude out/ or cache/ in git history)"
 paths = [
-  '''^lib/''',
-  '''^out/''',
-  '''^cache/''',
+  '''^lib/forge-std/''',
 ]
 
 [[rules]]
 id = "slh-dsa-secret-key"
 description = "SLH-DSA-SHA2-128s secret key or seed material (hex or base64)"
-regex = '''(?i)(?:\bsecret[-_\s]?key\b|\bsk_?seed\b|\bsk_?prf\b|[a-z0-9_]*_sk\b|\bsk\b)["']?\s*(?:[:=]\s*|\s+)["']?(?:(?:0x)?[0-9a-f]{32,128}|[A-Za-z0-9+/]{22,88}={0,2})["']?'''
+regex = '''(?i)(?:(?:[a-z0-9_]*_)?(?:secret[-_\s]?key|sk[-_]?seed|sk[-_]?prf|slh[-_]?sk)|[a-z0-9_]*_sk|\bsk\b)(?:_?hex)?["']?\s*(?:[:=]\s*|\s+)["']?(?:(?:0x)?[0-9a-f]{32,128}|[A-Za-z0-9+/_-]{22,88}={0,2})["']?'''
 tags = ["key", "post-quantum", "slh-dsa"]
   [rules.allowlist]
-  description = "Official public NIST FIPS 205 ACVP test vectors only (SHA-256 locked in CI)"
+  description = "Official public NIST FIPS 205 ACVP test vectors only (SHA-256 + git blob OID locked in CI)"
   paths = [
     '''^test/vectors/acvp/sha2_128s_keyGen\.json$''',
     '''^test/vectors/acvp/sha2_128s_sigGen\.json$''',
@@ -26,24 +24,24 @@ tags = ["key", "post-quantum", "slh-dsa"]
 
 [[rules]]
 id = "evm-private-key"
-description = "32-byte EVM hex private key assignment"
-regex = '''(?i)(?:private_?key|priv_?key|deployer_?key|wallet_?key|eth_?key|[a-z0-9_]+_pk)["']?\s*[:=]\s*["']?(?:0x)?[0-9a-f]{64}["']?'''
+description = "32-byte EVM hex private key assignment or CLI flag"
+regex = '''(?i)(?:(?:private|priv|deployer|wallet|eth)[-_]?key|[a-z0-9_]+_pk)["']?\s*(?:[:=]\s*|\s+)["']?(?:0x)?[0-9a-f]{64}["']?'''
 tags = ["key", "evm"]
 
 [[rules]]
 id = "eth-v3-keystore"
-description = "Ethereum/Foundry V3 encrypted keystore JSON"
-regex = '''"ciphertext"\s*:\s*"[0-9a-fA-F]{64}"'''
+description = "Ethereum/Foundry V3 or PQ encrypted keystore JSON"
+regex = '''(?i)"ciphertext"\s*:\s*"[0-9a-f]{64,128}"'''
 tags = ["key", "keystore", "evm"]
 
 [[rules]]
 id = "bip39-mnemonic"
-description = "BIP-39 mnemonic or recovery seed phrase (quoted or unquoted .env)"
-regex = '''(?i)(?:mnemonic|seed_?phrase|recovery_?phrase)["']?\s*[:=]\s*["']?([a-z]{3,10}\s+){11,23}[a-z]{3,10}["']?'''
+description = "BIP-39 mnemonic or recovery seed phrase (quoted, unquoted .env, or CLI flag)"
+regex = '''(?i)(?:mnemonic|seed[-_]?phrase|recovery[-_]?phrase)["']?\s*(?:[:=]\s*|\s+)["']?([a-z]{3,10}\s+){11,23}[a-z]{3,10}["']?'''
 tags = ["key", "mnemonic"]
 
 [[rules]]
 id = "cli-seed-flag"
-description = "Committed CLI deterministic seed argument"
-regex = '''pq_multisig_cli\.py[^\n]*--seed(?:-stdin)?\s+\S+'''
+description = "Committed CLI deterministic seed argument or --seed-stdin pipe"
+regex = '''pq_multisig_cli\.py[^\n]*(?:--seed(?:\s*=?\s*\S+)|--seed-stdin\b)'''
 tags = ["seed", "cli"]

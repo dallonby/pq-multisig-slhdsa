@@ -17,6 +17,7 @@ Security properties (hardened after adversarial red-team audit):
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -83,7 +84,24 @@ KIND_MAP = {
     "SET_PAUSED": 8,
 }
 VALID_KINDS = frozenset(KIND_MAP.values())
+KIND_NAMES = {v: k for k, v in KIND_MAP.items()}
+MAX_SIGNERS = 64
+MAX_BATCH_CALLS = 32
+MAX_EXECUTION_DELAY = 30 * 24 * 3600
+_ACTION_KEYS = frozenset({"kind", "calls", "signerA", "signerB", "param"})
+_CALL_KEYS = frozenset({"target", "value", "minGas", "data"})
 _HEX_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]*)$")
+_DEC_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and _DEC_INT_RE.fullmatch(val):
+        return int(val, 10)
+    raise ValueError(f"{name} must be an integer or base-10 integer string, got {val!r}")
 
 
 def _parse_hex(hex_str: str, expected_bytes: int | None = None) -> bytes:
@@ -254,34 +272,134 @@ def pack_erc1271_signatures(
     return bytes(out)
 
 
+def _validate_action_fields(
+    kind: int,
+    calls: Sequence[Tuple[str, int, int, bytes]],
+    signer_a: bytes,
+    signer_b: bytes,
+    param: int,
+    wallet: str | None = None,
+) -> None:
+    """Mirror Solidity `_validateAction` so signers cannot sign unexecutable actions."""
+    zero_b32 = b"\x00" * 32
+    zero_addr = b"\x00" * 20
+    wallet_raw = _parse_hex(wallet, expected_bytes=20) if wallet is not None else None
+
+    if kind == 0:  # CALL
+        if len(calls) != 1 or signer_a != zero_b32 or signer_b != zero_b32 or param != 0:
+            raise ValueError("Invalid CALL action: requires exactly 1 call and zero signerA/signerB/param")
+    elif kind == 1:  # BATCH_CALL
+        if not (1 <= len(calls) <= MAX_BATCH_CALLS) or signer_a != zero_b32 or signer_b != zero_b32 or param != 0:
+            raise ValueError(
+                f"Invalid BATCH_CALL action: requires 1..{MAX_BATCH_CALLS} calls and zero signerA/signerB/param"
+            )
+    elif kind in (2, 3):  # ADD_SIGNER, REMOVE_SIGNER
+        if len(calls) != 0 or signer_a == zero_b32 or signer_b != zero_b32 or param != 0:
+            raise ValueError("Invalid ADD_SIGNER/REMOVE_SIGNER action: requires non-zero signerA only")
+    elif kind == 4:  # REPLACE_SIGNER
+        if len(calls) != 0 or signer_a == zero_b32 or signer_b == zero_b32 or signer_a == signer_b or param != 0:
+            raise ValueError("Invalid REPLACE_SIGNER action: requires distinct non-zero signerA and signerB only")
+    elif kind in (5, 6):  # SET_THRESHOLD, SET_PAUSE_THRESHOLD
+        if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or not (1 <= param <= MAX_SIGNERS):
+            raise ValueError(f"Invalid threshold action: requires param in [1, {MAX_SIGNERS}] only")
+    elif kind == 7:  # SET_EXECUTION_DELAY
+        if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or param > MAX_EXECUTION_DELAY:
+            raise ValueError(f"Invalid SET_EXECUTION_DELAY action: requires param <= {MAX_EXECUTION_DELAY} only")
+    elif kind == 8:  # SET_PAUSED
+        if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or param > 1:
+            raise ValueError("Invalid SET_PAUSED action: requires param in {0, 1} only")
+    else:
+        raise ValueError(f"Invalid ProposalKind: {kind!r}")
+
+    if kind in (0, 1):
+        for idx, (target, value, min_gas, _) in enumerate(calls):
+            _u256(value)
+            _u256(min_gas)
+            t_raw = _parse_hex(target, expected_bytes=20)
+            if t_raw == zero_addr:
+                raise ValueError(f"calls[{idx}].target cannot be the zero address")
+            if wallet_raw is not None and t_raw == wallet_raw:
+                raise ValueError(f"calls[{idx}].target cannot be the wallet itself")
+
+
 def _load_action_json(path: str) -> Tuple[int, List[Tuple[str, int, int, bytes]], bytes, bytes, int, Dict[str, Any]]:
-    raw = json.loads(pathlib.Path(path).read_text())
+    raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Action JSON root must be an object")
+    unknown_top = set(raw.keys()) - _ACTION_KEYS
+    if unknown_top:
+        raise ValueError(f"Unexpected Action JSON keys (possible typo): {sorted(unknown_top)}")
+    if "kind" not in raw:
+        raise ValueError("Action JSON missing required field 'kind'")
+
     kind_val = raw["kind"]
-    kind = KIND_MAP[kind_val] if isinstance(kind_val, str) else int(kind_val)
+    if isinstance(kind_val, str):
+        if kind_val not in KIND_MAP:
+            raise ValueError(f"Unknown ProposalKind name: {kind_val!r}")
+        kind = KIND_MAP[kind_val]
+    else:
+        kind = _strict_int(kind_val, "kind")
+        if kind not in VALID_KINDS:
+            raise ValueError(f"Invalid ProposalKind: {kind!r}")
+
+    raw_calls = raw.get("calls", [])
+    if not isinstance(raw_calls, list):
+        raise ValueError("Action JSON 'calls' must be a list")
+
     calls: List[Tuple[str, int, int, bytes]] = []
-    for c in raw.get("calls", []):
-        calls.append((
-            c["target"],
-            int(c.get("value", 0)),
-            int(c.get("minGas", 0)),
-            _parse_hex(c.get("data", "0x")),
-        ))
+    for idx, c in enumerate(raw_calls):
+        if not isinstance(c, dict):
+            raise ValueError(f"calls[{idx}] must be an object")
+        unknown_call = set(c.keys()) - _CALL_KEYS
+        if unknown_call:
+            raise ValueError(f"Unexpected keys in calls[{idx}] (possible typo): {sorted(unknown_call)}")
+        if "target" not in c:
+            raise ValueError(f"calls[{idx}] missing required field 'target'")
+        target = c["target"]
+        _parse_hex(target, expected_bytes=20)
+        value = _strict_int(c.get("value", 0), f"calls[{idx}].value")
+        min_gas = _strict_int(c.get("minGas", 0), f"calls[{idx}].minGas")
+        _u256(value)
+        _u256(min_gas)
+        data = _parse_hex(c.get("data", "0x"))
+        calls.append((target, value, min_gas, data))
+
     signer_a = _b32(raw.get("signerA", "0x" + "00" * 32))
     signer_b = _b32(raw.get("signerB", "0x" + "00" * 32))
-    param = int(raw.get("param", 0))
+    param = _strict_int(raw.get("param", 0), "param")
+    _u64(param)
     return kind, calls, signer_a, signer_b, param, raw
 
 
 def _read_keyfile(path: str) -> Tuple[bytes, bytes]:
-    p = pathlib.Path(path)
-    st = os.stat(p, follow_symlinks=False)
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"Refusing to read symlink keyfile: {p}")
-    if (st.st_mode & 0o077) != 0:
-        raise PermissionError(
-            f"Refusing to read insecure keyfile {p} (mode {oct(stat.S_IMODE(st.st_mode))}); run chmod 0600"
-        )
-    data = json.loads(p.read_text())
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to read symlink keyfile: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to read non-regular keyfile: {path}")
+        if (st.st_mode & 0o077) != 0:
+            raise PermissionError(
+                f"Refusing to read insecure keyfile {path} (mode {oct(stat.S_IMODE(st.st_mode))}); run chmod 0600"
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            data = json.loads(f.read())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if not isinstance(data, dict):
+        raise ValueError("Keyfile JSON root must be an object")
     sk = _parse_hex(data["secretKey"], expected_bytes=slh.SK_BYTES)
     pk = _parse_hex(data["publicKey"], expected_bytes=slh.PK_BYTES)
     if pk != sk[32:64]:
@@ -354,26 +472,47 @@ def _cmd_sign(args: argparse.Namespace) -> None:
 
 def _cmd_sign_action(args: argparse.Namespace) -> None:
     sk, pk = _read_keyfile(args.keyfile)
-    kind, calls, signer_a, signer_b, param, raw = _load_action_json(args.action_file)
+    if args.deadline == 0:
+        raise ValueError("deadline must be non-zero (on-chain ZeroDeadline)")
+    kind, calls, signer_a, signer_b, param, _ = _load_action_json(args.action_file)
+    _validate_action_fields(kind, calls, signer_a, signer_b, param, wallet=args.wallet)
     act_hash = hash_action(kind, calls, signer_a, signer_b, param)
 
     if args.mode == "proposal":
+        if args.salt is None:
+            raise ValueError("--salt is required when --mode proposal")
+        if args.nonce is not None:
+            raise ValueError("--nonce is only valid when --mode direct")
         salt = _b32(args.salt)
         pid = compute_proposal_id(args.chain_id, args.wallet, args.epoch, act_hash, args.deadline, salt)
         digest = proposal_digest(args.chain_id, args.wallet, args.epoch, pid, act_hash, args.deadline)
         ctx = CTX_PROPOSAL
         extra = {"proposalId": "0x" + pid.hex(), "salt": "0x" + salt.hex()}
+        mode_summary = f"salt=0x{salt.hex()} proposalId=0x{pid.hex()}"
     else:
+        if args.nonce is None:
+            raise ValueError("--nonce is required when --mode direct")
+        if args.salt is not None:
+            raise ValueError("--salt is only valid when --mode proposal")
         digest = direct_digest(args.chain_id, args.wallet, args.epoch, args.nonce, act_hash, args.deadline)
         ctx = CTX_DIRECT
         extra = {"directNonce": args.nonce}
+        mode_summary = f"directNonce={args.nonce}"
 
-    # Print human-readable summary to stderr so signers verify what they are authorizing
+    # Print complete human-readable authorization payload to stderr (anti-blind-signing)
     sys.stderr.write(
         f"[SIGN-ACTION] mode={args.mode} chainId={args.chain_id} wallet={args.wallet} "
-        f"epoch={args.epoch} deadline={args.deadline} kind={raw['kind']} "
-        f"calls={len(calls)} actionHash=0x{act_hash.hex()}\n"
+        f"epoch={args.epoch} deadline={args.deadline} {mode_summary}\n"
+        f"  kind={KIND_NAMES[kind]}({kind}) calls={len(calls)} "
+        f"signerA=0x{signer_a.hex()} signerB=0x{signer_b.hex()} param={param}\n"
+        f"  actionHash=0x{act_hash.hex()} digest=0x{digest.hex()}\n"
     )
+    for idx, (target, value, min_gas, data) in enumerate(calls):
+        sys.stderr.write(
+            f"  call[{idx}] target={target} value={value} minGas={min_gas} "
+            f"dataLen={len(data)} data=0x{data.hex()}\n"
+        )
+
     out = _sign_and_format(sk, pk, digest, ctx, args.deterministic)
     out["actionHash"] = "0x" + act_hash.hex()
     out.update(extra)
@@ -442,8 +581,23 @@ def _cmd_digest_erc1271(args: argparse.Namespace) -> None:
 
 def _cmd_pack_erc1271(args: argparse.Namespace) -> None:
     proofs: List[Tuple[bytes, bytes]] = []
+    expected_ctx = CTX_ERC1271.decode()
+    expected_digest: bytes | None = None
     for fpath in args.proof_files:
-        obj = json.loads(pathlib.Path(fpath).read_text())
+        obj = json.loads(pathlib.Path(fpath).read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"Proof file {fpath} must be a JSON object")
+        ctx = obj.get("context")
+        if ctx != expected_ctx:
+            raise ValueError(
+                f"Proof file {fpath} has context {ctx!r}; expected {expected_ctx!r} for EIP-1271 packing"
+            )
+        if "digest" in obj:
+            dig = _b32(obj["digest"])
+            if expected_digest is None:
+                expected_digest = dig
+            elif dig != expected_digest:
+                raise ValueError(f"Proof file {fpath} digest does not match previous proofs")
         proofs.append((_b32(obj["publicKey"]), _parse_hex(obj["signature"], expected_bytes=slh.SIG_BYTES)))
     print("0x" + pack_erc1271_signatures(proofs).hex())
 
@@ -473,8 +627,8 @@ def main() -> None:
     p_sa.add_argument("--wallet", required=True)
     p_sa.add_argument("--epoch", type=int, required=True)
     p_sa.add_argument("--deadline", type=int, required=True)
-    p_sa.add_argument("--salt", default="0x" + "00" * 32, help="32-byte proposal salt (mode=proposal)")
-    p_sa.add_argument("--nonce", type=int, default=0, help="directNonce (mode=direct)")
+    p_sa.add_argument("--salt", default=None, help="32-byte proposal salt (required for mode=proposal)")
+    p_sa.add_argument("--nonce", type=int, default=None, help="directNonce (required for mode=direct)")
     p_sa.add_argument("--deterministic", action="store_true")
     p_sa.set_defaults(func=_cmd_sign_action)
 

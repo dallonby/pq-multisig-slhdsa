@@ -6,6 +6,7 @@ import {ISLHDSAVerifier} from "../src/interfaces/ISLHDSAVerifier.sol";
 import {IPQMultisigWallet} from "../src/interfaces/IPQMultisigWallet.sol";
 import {PQMultisigWalletOptimized} from "../src/optimized/PQMultisigWalletOptimized.sol";
 import {PQMultisigWalletPOC} from "../src/poc/PQMultisigWalletPOC.sol";
+import {PQMultisigFactory} from "../src/PQMultisigFactory.sol";
 import {SLHDSASha2_128sOptimized} from "../src/optimized/SLHDSASha2_128sOptimized.sol";
 import {SLHDSASha2_128sReference} from "../src/poc/SLHDSASha2_128sReference.sol";
 
@@ -362,5 +363,153 @@ contract AdversarialAuditTest is Test {
         assertFalse(refVerifier.verifyDigest32(pk, bytes32(0), ctx255, sig));
         assertFalse(optimized.verifyInternal(pk, largeMessage, sig));
         assertFalse(refVerifier.verifyInternal(pk, largeMessage, sig));
+    }
+
+    /// @notice Delta Red-Team HIGH-1 regression: neither a rogue signer front-running `approveCancel`
+    ///         (triggering threshold mid-batch) nor an unauthenticated MEV searcher copying `proofs[0]`
+    ///         can sabotage `approveCancelBatch` to let a timelocked malicious proposal execute.
+    function test_ApproveCancelBatchImmuneToRogueSignerAndMevFrontRun_BothWallets() public {
+        AuditSignerVerifier verifier = new AuditSignerVerifier();
+        bytes32[] memory keys = new bytes32[](5);
+        for (uint256 i = 0; i < 5; ++i) {
+            keys[i] = bytes32(i + 1);
+        }
+        PQMultisigWalletOptimized opt = new PQMultisigWalletOptimized(verifier, keys, 3, 1, 1 hours);
+        PQMultisigWalletPOC poc = new PQMultisigWalletPOC(verifier, keys, 3, 1, 1 hours);
+        _verifyCancelBatchFrontRunImmunity(opt, keys);
+        _verifyCancelBatchFrontRunImmunity(poc, keys);
+    }
+
+    function _verifyCancelBatchFrontRunImmunity(IPQMultisigWallet wallet, bytes32[] memory keys) internal {
+        vm.deal(address(wallet), 100 ether);
+        address attacker = makeAddr("cancel-frontrun-attacker");
+        IPQMultisigWallet.CallSpec[] memory calls = new IPQMultisigWallet.CallSpec[](1);
+        calls[0] = IPQMultisigWallet.CallSpec(attacker, 50 ether, 0, "");
+        IPQMultisigWallet.Action memory drain = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.CALL, calls, bytes32(0), bytes32(0), 0
+        );
+        uint64 dl = uint64(block.timestamp + 1 days);
+
+        // --- Vector A: Rogue signer #3 front-runs approveCancel before honest approveCancelBatch([0,1,2]) ---
+        bytes32 saltA = sha256("cancel-vec-a");
+        bytes32 h = wallet.hashAction(drain);
+        bytes32 pidA = wallet.computeProposalId(1, h, dl, saltA);
+        bytes32 propDigA = wallet.proposalDigest(1, pidA, h, dl);
+        wallet.propose(saltA, drain, dl, _proof(keys[0], propDigA, "PQMultisig:v1:Proposal"));
+        wallet.approve(pidA, _proof(keys[1], propDigA, "PQMultisig:v1:Proposal"));
+        wallet.approve(pidA, _proof(keys[2], propDigA, "PQMultisig:v1:Proposal"));
+
+        bytes32 cancelDigA = wallet.cancelDigest(1, pidA);
+        // Rogue signer front-runs 1 cancel approval
+        wallet.approveCancel(pidA, _proof(keys[3], cancelDigA, "PQMultisig:v1:Cancel"));
+
+        // Honest 3-proof batch STILL succeeds (breaks cleanly once canceled) and blocks execution!
+        IPQMultisigWallet.SignerProof[] memory cancelBatchA = new IPQMultisigWallet.SignerProof[](3);
+        cancelBatchA[0] = _proof(keys[0], cancelDigA, "PQMultisig:v1:Cancel");
+        cancelBatchA[1] = _proof(keys[1], cancelDigA, "PQMultisig:v1:Cancel");
+        cancelBatchA[2] = _proof(keys[2], cancelDigA, "PQMultisig:v1:Cancel");
+        wallet.approveCancelBatch(pidA, cancelBatchA);
+        assertTrue(wallet.getProposal(pidA).canceled);
+
+        vm.warp(wallet.getProposal(pidA).readyAt);
+        vm.expectRevert(IPQMultisigWallet.ProposalAlreadyCanceled.selector);
+        wallet.executeProposal(pidA, drain);
+        assertEq(attacker.balance, 0);
+
+        // --- Vector B: Unauthenticated MEV searcher steals proofs[0] and front-runs approveCancel ---
+        uint64 dlB = uint64(block.timestamp + 1 days);
+        bytes32 saltB = sha256("cancel-vec-b");
+        bytes32 pidB = wallet.computeProposalId(1, h, dlB, saltB);
+        bytes32 propDigB = wallet.proposalDigest(1, pidB, h, dlB);
+        wallet.propose(saltB, drain, dlB, _proof(keys[0], propDigB, "PQMultisig:v1:Proposal"));
+        wallet.approve(pidB, _proof(keys[1], propDigB, "PQMultisig:v1:Proposal"));
+        wallet.approve(pidB, _proof(keys[2], propDigB, "PQMultisig:v1:Proposal"));
+
+        bytes32 cancelDigB = wallet.cancelDigest(1, pidB);
+        IPQMultisigWallet.SignerProof[] memory cancelBatchB = new IPQMultisigWallet.SignerProof[](3);
+        cancelBatchB[0] = _proof(keys[0], cancelDigB, "PQMultisig:v1:Cancel");
+        cancelBatchB[1] = _proof(keys[1], cancelDigB, "PQMultisig:v1:Cancel");
+        cancelBatchB[2] = _proof(keys[2], cancelDigB, "PQMultisig:v1:Cancel");
+
+        // MEV searcher copies cancelBatchB[0] and submits it first
+        wallet.approveCancel(pidB, cancelBatchB[0]);
+        // Victim's approveCancelBatch skips already-recorded keys[0], applies keys[1] & keys[2], cancels!
+        wallet.approveCancelBatch(pidB, cancelBatchB);
+        assertTrue(wallet.getProposal(pidB).canceled);
+
+        // Intra-batch duplicate still strictly rejected
+        bytes32 saltC = sha256("cancel-vec-dup");
+        bytes32 pidC = wallet.computeProposalId(1, h, dlB, saltC);
+        bytes32 propDigC = wallet.proposalDigest(1, pidC, h, dlB);
+        wallet.propose(saltC, drain, dlB, _proof(keys[0], propDigC, "PQMultisig:v1:Proposal"));
+        bytes32 cancelDigC = wallet.cancelDigest(1, pidC);
+        IPQMultisigWallet.SignerProof[] memory dupBatch = new IPQMultisigWallet.SignerProof[](2);
+        dupBatch[0] = _proof(keys[0], cancelDigC, "PQMultisig:v1:Cancel");
+        dupBatch[1] = dupBatch[0];
+        vm.expectRevert(IPQMultisigWallet.AlreadyApprovedCancel.selector);
+        wallet.approveCancelBatch(pidC, dupBatch);
+    }
+
+    /// @notice Delta Red-Team MEDIUM-1 regression: unauthenticated MEV front-running of `approveBatch`
+    ///         cannot grief quorum on deadline edge; all-already-approved and intra-batch duplicates revert.
+    function test_ApproveBatchImmuneToMevFrontRun_BothWallets() public {
+        AuditSignerVerifier verifier = new AuditSignerVerifier();
+        bytes32[] memory keys = new bytes32[](3);
+        keys[0] = bytes32(uint256(1));
+        keys[1] = bytes32(uint256(2));
+        keys[2] = bytes32(uint256(3));
+        PQMultisigWalletOptimized opt = new PQMultisigWalletOptimized(verifier, keys, 3, 1, 0);
+        PQMultisigWalletPOC poc = new PQMultisigWalletPOC(verifier, keys, 3, 1, 0);
+        _verifyApproveBatchFrontRunImmunity(opt, keys);
+        _verifyApproveBatchFrontRunImmunity(poc, keys);
+    }
+
+    function _verifyApproveBatchFrontRunImmunity(IPQMultisigWallet wallet, bytes32[] memory keys) internal {
+        IPQMultisigWallet.CallSpec[] memory noCalls = new IPQMultisigWallet.CallSpec[](0);
+        IPQMultisigWallet.Action memory act = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.SET_EXECUTION_DELAY, noCalls, bytes32(0), bytes32(0), 60
+        );
+        uint64 dl = uint64(block.timestamp); // exact deadline edge!
+        bytes32 salt = sha256("approve-batch-mev");
+        bytes32 h = wallet.hashAction(act);
+        bytes32 pid = wallet.computeProposalId(1, h, dl, salt);
+        bytes32 dig = wallet.proposalDigest(1, pid, h, dl);
+
+        wallet.propose(salt, act, dl, _proof(keys[0], dig, "PQMultisig:v1:Proposal"));
+
+        IPQMultisigWallet.SignerProof[] memory batch = new IPQMultisigWallet.SignerProof[](2);
+        batch[0] = _proof(keys[1], dig, "PQMultisig:v1:Proposal");
+        batch[1] = _proof(keys[2], dig, "PQMultisig:v1:Proposal");
+
+        // MEV front-runner copies batch[0]
+        wallet.approve(pid, batch[0]);
+        // Honest approveBatch skips keys[1], applies keys[2], reaches quorum 3/3 cleanly!
+        wallet.approveBatch(pid, batch);
+        assertTrue(wallet.getProposal(pid).quorumReached);
+        assertEq(wallet.getProposal(pid).approvalCount, 3);
+
+        // Resubmitting an all-already-approved batch reverts AlreadyApproved
+        vm.expectRevert(IPQMultisigWallet.AlreadyApproved.selector);
+        wallet.approveBatch(pid, batch);
+    }
+
+    /// @notice Delta Red-Team LOW-2 & INFO-2 regression: `PQMultisigFactory.predictAddress` rejects
+    ///         EOA/codeless verifiers and preserves `ZeroPubKey` precedence over `DuplicateSigner`.
+    function test_FactoryPredictAddressValidatesVerifierCodeAndZeroKeyPrecedence() public {
+        PQMultisigFactory factory = new PQMultisigFactory();
+        AuditSignerVerifier verifier = new AuditSignerVerifier();
+
+        bytes32[] memory validKeys = new bytes32[](1);
+        validKeys[0] = bytes32(uint256(1));
+        address eoaVerifier = makeAddr("codeless-eoa-verifier");
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        factory.predictAddress(ISLHDSAVerifier(eoaVerifier), validKeys, 1, 1, 0, bytes32(0));
+
+        bytes32[] memory dualInvalid = new bytes32[](3);
+        dualInvalid[0] = bytes32(uint256(1));
+        dualInvalid[1] = bytes32(0);
+        dualInvalid[2] = bytes32(uint256(1));
+        vm.expectRevert(IPQMultisigWallet.ZeroPubKey.selector);
+        factory.predictAddress(verifier, dualInvalid, 1, 1, 0, bytes32(0));
     }
 }

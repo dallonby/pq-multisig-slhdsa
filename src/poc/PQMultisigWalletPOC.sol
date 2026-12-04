@@ -329,6 +329,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             if (existing.executed) revert ProposalAlreadyExecuted();
             if (existing.canceled) revert ProposalAlreadyCanceled();
             if (existing.epoch != epoch) revert StaleEpoch();
+            if (existing.deadline != deadline) revert DeadlineExpired();
             if (existing.actionHash != actionHash) revert ActionHashMismatch();
             bytes32 existingDigest = proposalDigest(epoch, proposalId, actionHash, deadline);
             _recordApproval(proposalId, existing, existingDigest, proposerProof);
@@ -381,9 +382,20 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (len == 0) revert InvalidProofCount();
         ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = proposalDigest(p.epoch, proposalId, p.actionHash, p.deadline);
+        uint64 initialMask = p.approvalMask;
+        uint64 batchSeen = 0;
+        uint256 applied = 0;
         for (uint256 i = 0; i < len; ++i) {
+            uint8 sp1 = _pubKeyToSlotPlusOne[proofs[i].pubKey];
+            if (sp1 == 0) revert SignerNotActive();
+            uint64 bit = uint64(1) << uint64(sp1 - 1);
+            if ((batchSeen & bit) != 0) revert AlreadyApproved();
+            batchSeen |= bit;
+            if ((initialMask & bit) != 0) continue;
             _recordApproval(proposalId, p, digest, proofs[i]);
+            ++applied;
         }
+        if (applied == 0) revert AlreadyApproved();
     }
 
     function executeProposal(bytes32 proposalId, Action calldata action) external override nonReentrant {
@@ -414,10 +426,21 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (len == 0) revert InvalidProofCount();
         ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = cancelDigest(p.epoch, proposalId);
+        uint64 initialMask = p.cancelMask;
+        uint64 batchSeen = 0;
+        uint256 applied = 0;
         for (uint256 i = 0; i < len; ++i) {
-            if (p.canceled) revert ProposalAlreadyCanceled();
+            if (p.canceled) break;
+            uint8 sp1 = _pubKeyToSlotPlusOne[proofs[i].pubKey];
+            if (sp1 == 0) revert SignerNotActive();
+            uint64 bit = uint64(1) << uint64(sp1 - 1);
+            if ((batchSeen & bit) != 0) revert AlreadyApprovedCancel();
+            batchSeen |= bit;
+            if ((initialMask & bit) != 0) continue;
             _recordCancelApproval(proposalId, p, digest, proofs[i]);
+            ++applied;
         }
+        if (applied == 0) revert AlreadyApprovedCancel();
     }
 
     function cancelProposal(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {

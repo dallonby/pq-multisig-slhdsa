@@ -16,8 +16,9 @@ This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wa
      `proposalId = sha256(abi.encode(TYPEHASH_PROPOSAL_ID, domainSeparator(), epoch, actionHash, deadline, salt))`
    - Honest signers choose a fresh 32-byte `salt` off-chain; compromised signers spamming proposals under other salts cannot collide with or invalidate pre-signed proposals or approvals.
    - If a compromised signer observes `(salt, action, deadline)` in the mempool and front-runs `propose` with their own valid signature, the honest signer's `propose(salt, ...)` seamlessly degrades into recording their approval instead of reverting.
-4. **Staged Cancellation (`approveCancel` / `approveCancelBatch`)**:
-   - Scales cancellation of timelocked proposals up to `64-of-64` signers (1 SLH-DSA signature per tx) alongside single-tx atomic `cancelProposal`.
+4. **Idempotent Batch Approvals & Staged Cancellation (`approveBatch`, `approveCancel`, `approveCancelBatch`)**:
+   - Scales approval and cancellation of timelocked proposals up to `64-of-64` signers (1 SLH-DSA signature per tx) alongside single-tx atomic `cancelProposal`.
+   - Both `approveBatch` and `approveCancelBatch` idempotently skip signers already recorded on-chain (eliminating unauthenticated MEV mempool front-run griefing), and `approveCancelBatch` cleanly exits once cancellation quorum is reached (preventing rogue-signer or concurrent-canceler sabotage of emergency cancellations).
 5. **Strict Cryptographic Domain Separation (FIPS 205 Pure Mode + SHA-256)**:
    - Every signature is verified under **FIPS 205 Algorithm 24 (`slh_verify`) Pure SLH-DSA** with distinct versioned context strings (`ctx`):
      - `PQMultisig:v1:Proposal` — creating or approving a staged proposal

@@ -33,7 +33,6 @@ contract PQMultisigFactory {
         bytes32 userSalt
     ) external returns (address wallet) {
         _validateConfig(verifier, initialSigners, threshold, pauseThreshold, executionDelay);
-        if (address(verifier).code.length == 0) revert IPQMultisigWallet.InvalidVerifier();
 
         bytes32 salt = _deriveSalt(verifier, initialSigners, threshold, pauseThreshold, executionDelay, userSalt);
         wallet = address(
@@ -70,8 +69,10 @@ contract PQMultisigFactory {
         uint8 threshold,
         uint8 pauseThreshold,
         uint64 executionDelay
-    ) internal pure {
-        if (address(verifier) == address(0)) revert IPQMultisigWallet.InvalidVerifier();
+    ) internal view {
+        if (address(verifier) == address(0) || address(verifier).code.length == 0) {
+            revert IPQMultisigWallet.InvalidVerifier();
+        }
         uint256 count = initialSigners.length;
         if (count == 0 || count > MAX_SIGNERS) revert IPQMultisigWallet.InvalidSignerSet();
         if (threshold == 0 || threshold > count) revert IPQMultisigWallet.InvalidThreshold();
@@ -81,7 +82,7 @@ contract PQMultisigFactory {
         for (uint256 i = 0; i < count;) {
             bytes32 pk = initialSigners[i];
             if (pk == bytes32(0)) revert IPQMultisigWallet.ZeroPubKey();
-            for (uint256 j = i + 1; j < count;) {
+            for (uint256 j = 0; j < i;) {
                 if (initialSigners[j] == pk) revert IPQMultisigWallet.DuplicateSigner();
                 unchecked {
                     ++j;

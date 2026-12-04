@@ -20,13 +20,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify SHA-256 integrity of allowlisted NIST ACVP vectors
+      - name: Verify SHA-256 and full-history git blob integrity of allowlisted NIST ACVP vectors
         run: |
           sha256sum -c - <<'EOF'
           f4bf2c4db57239c1b31bf92ab67cc7d321d617a0dc57efa9e3764628c9143120  test/vectors/acvp/sha2_128s_keyGen.json
           a4e5a795ba49d8daeb9a4f3c09b648588418b2abf4724df95ecf657f6fbabd27  test/vectors/acvp/sha2_128s_sigGen.json
           e6470392e63a88bc354c95a2df9d9101233b891c88bf42eb6d9d15d5eb87cd9f  test/vectors/acvp/sha2_128s_sigVer.json
           EOF
+
+          for entry in \
+            "956946418824d2d902ce3cb83492da4bb283d4ab test/vectors/acvp/sha2_128s_keyGen.json" \
+            "ba5a41cf6958d502a4345ac58f8590294b12b706 test/vectors/acvp/sha2_128s_sigGen.json" \
+            "d8e029589e923661e34eb975e74d8db7d1fa0429 test/vectors/acvp/sha2_128s_sigVer.json"; do
+            set -- $entry
+            expected=$1
+            path=$2
+            bad=$(git log --all --format='%H' -- "$path" | while read -r c; do
+              oid=$(git ls-tree "$c" -- "$path" | awk '{print $3}')
+              if [ -n "$oid" ] && [ "$oid" != "$expected" ]; then
+                echo "$c:$oid"
+              fi
+            done)
+            if [ -n "$bad" ]; then
+              echo "Unexpected historical blob OID for $path: $bad" >&2
+              exit 1
+            fi
+          done
 
       - name: Run Gitleaks
         # gitleaks/gitleaks-action v2 pinned to immutable commit SHA
