@@ -19,6 +19,7 @@ Security properties (hardened after adversarial red-team audit):
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import getpass
 import hashlib
@@ -31,6 +32,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -575,8 +577,12 @@ def _yubikey_chalresp_hw(slot: int, challenge: bytes) -> bytes:
     return _parse_hex(raw_hex, expected_bytes=20)
 
 
-def _yubikey_fido2_client(rp_id: str):
-    """Create a python-fido2 Fido2Client compatible with both fido2 v1.x and v2.x."""
+def _yubikey_fido2_client(rp_id: str, *, pin_cache: Optional[List[str]] = None):
+    """Create a python-fido2 Fido2Client compatible with both fido2 v1.x and v2.x.
+
+    In python-fido2 v2.x, HmacSecretExtension defaults to `allow_hmac_secret=False`
+    (only enabling WebAuthn `prf`), so we explicitly pass `HmacSecretExtension(allow_hmac_secret=True)`.
+    """
     try:
         from fido2.client import Fido2Client, UserInteraction
         from fido2.hid import CtapHidDevice
@@ -592,23 +598,37 @@ def _yubikey_fido2_client(rp_id: str):
     dev = devices[0]
 
     class _CliInteraction(UserInteraction):
+        def __init__(self) -> None:
+            self._used_cached_pin = False
+
         def prompt_up(self) -> None:
             sys.stderr.write("[YUBIKEY] Touch your YubiKey now...\n")
+            sys.stderr.flush()
 
         def request_pin(self, permissions, rd_id):
-            return getpass.getpass("Enter YubiKey FIDO2 PIN: ")
+            if pin_cache is not None and pin_cache and not self._used_cached_pin:
+                self._used_cached_pin = True
+                return pin_cache[0]
+            pin = getpass.getpass("Enter YubiKey FIDO2 PIN: ")
+            if pin_cache is not None:
+                pin_cache[:] = [pin]
+                self._used_cached_pin = True
+            return pin
 
         def request_uv(self, permissions, rd_id):
             sys.stderr.write("[YUBIKEY] Complete user verification on your YubiKey...\n")
+            sys.stderr.flush()
 
     origin = f"https://{rp_id}"
     try:
         from fido2.client import DefaultClientDataCollector
+        from fido2.ctap2.extensions import HmacSecretExtension
 
         return Fido2Client(
             dev,
             client_data_collector=DefaultClientDataCollector(origin),
             user_interaction=_CliInteraction(),
+            extensions=[HmacSecretExtension(allow_hmac_secret=True)],
         )
     except ImportError:
         return Fido2Client(dev, origin, user_interaction=_CliInteraction())
@@ -634,13 +654,77 @@ def _yk_chalresp_scrypt_salt(label: str) -> bytes:
     return hashlib.sha256(f"PQMultisig:v1:YubiKey:ChalResp:ScryptSalt:{label}".encode("utf-8")).digest()
 
 
+def _get_fido2_extension_results(response: Any) -> Any:
+    """Return client extension results across python-fido2 v2.x (`client_extension_results`)
+    and v1.x (`extension_results`)."""
+    ext = getattr(response, "client_extension_results", None)
+    if ext is not None:
+        return ext
+    return getattr(response, "extension_results", None)
+
+
+def _extract_hmac_created(response: Any) -> bool:
+    ext = _get_fido2_extension_results(response)
+    if ext is None:
+        return False
+    val = getattr(ext, "hmac_create_secret", None)
+    if isinstance(val, bool):
+        return val
+    if isinstance(ext, Mapping):
+        return bool(ext.get("hmacCreateSecret"))
+    return False
+
+
+def _extract_hmac_output1_optional(response: Any) -> Optional[bytes]:
+    """Extract raw 32-byte hmac-secret `output1` across python-fido2 v2.x and v1.x.
+
+    Note: In python-fido2 v2.x, dict access on `AuthenticationExtensionsClientOutputs`
+    base64url-encodes `bytes` fields, whereas attribute access (`.hmac_get_secret.output1`)
+    returns raw `bytes`. We prefer attribute access and also safely decode base64url fallback.
+    """
+    ext = _get_fido2_extension_results(response)
+    if ext is None:
+        return None
+    hmac_obj = getattr(ext, "hmac_get_secret", None)
+    if hmac_obj is not None:
+        out1 = getattr(hmac_obj, "output1", None)
+        if isinstance(out1, (bytes, bytearray)) and len(out1) == 32:
+            return bytes(out1)
+    if isinstance(ext, Mapping):
+        hmac_res = ext.get("hmacGetSecret")
+        if hmac_res is not None:
+            out1 = getattr(hmac_res, "output1", None)
+            if out1 is None and isinstance(hmac_res, Mapping):
+                out1 = hmac_res.get("output1")
+            if isinstance(out1, (bytes, bytearray)) and len(out1) == 32:
+                return bytes(out1)
+            if isinstance(out1, str):
+                padded = out1 + "=" * (-len(out1) % 4)
+                decoded = base64.urlsafe_b64decode(padded)
+                if len(decoded) == 32:
+                    return decoded
+    return None
+
+
 def _extract_hmac_output1(assertion: Any) -> bytes:
-    ext = getattr(assertion, "extension_results", None) or {}
-    hmac_res = ext.get("hmacGetSecret") or {}
-    output1 = hmac_res.get("output1")
-    if not isinstance(output1, (bytes, bytearray)) or len(output1) != 32:
+    output1 = _extract_hmac_output1_optional(assertion)
+    if output1 is None:
         raise RuntimeError("FIDO2 authenticator did not return a 32-byte hmac-secret output")
-    return bytes(output1)
+    return output1
+
+
+def _extract_created_credential_id(res: Any) -> bytes:
+    raw_id = getattr(res, "raw_id", None)
+    if isinstance(raw_id, (bytes, bytearray)) and raw_id:
+        return bytes(raw_id)
+    att_obj = getattr(res, "attestation_object", None)
+    if att_obj is None:
+        inner = getattr(res, "response", None)
+        att_obj = getattr(inner, "attestation_object", None)
+    cred_data = att_obj.auth_data.credential_data if att_obj is not None else None
+    if cred_data is None or not cred_data.credential_id:
+        raise RuntimeError("FIDO2 make_credential returned empty credentialId")
+    return bytes(cred_data.credential_id)
 
 
 def _select_resident_assertion_index(assertions: Sequence[Any], label: str) -> int:
@@ -669,9 +753,20 @@ def _select_resident_assertion_index(assertions: Sequence[Any], label: str) -> i
     )
 
 
-def _yubikey_fido2_create_credential(rp_id: str, label: str, *, resident: bool = True) -> bytes:
-    """Create a FIDO2 credential (discoverable/resident by default) with hmac-secret enabled."""
-    client = _yubikey_fido2_client(rp_id)
+def _yubikey_fido2_create_credential(
+    rp_id: str,
+    label: str,
+    *,
+    resident: bool = True,
+    salt: Optional[bytes] = None,
+    pin_cache: Optional[List[str]] = None,
+) -> Tuple[bytes, Optional[bytes]]:
+    """Create a FIDO2 credential (discoverable/resident by default) with hmac-secret enabled.
+
+    Returns `(credential_id, mc_hmac_output1)` where `mc_hmac_output1` is populated when the
+    authenticator supports CTAP 2.2 `hmac-secret-mc` and `salt` was provided.
+    """
+    client = _yubikey_fido2_client(rp_id, pin_cache=pin_cache)
     user_id = _yk_fido2_user_id(label)
     challenge = os.urandom(32)
     auth_sel: Dict[str, Any] = {
@@ -680,6 +775,11 @@ def _yubikey_fido2_create_credential(rp_id: str, label: str, *, resident: bool =
     }
     if resident:
         auth_sel["requireResidentKey"] = True
+    extensions: Dict[str, Any] = {"hmacCreateSecret": True}
+    if salt is not None:
+        if len(salt) != 32:
+            raise ValueError("FIDO2 hmac-secret salt must be 32 bytes")
+        extensions["hmacGetSecret"] = {"salt1": salt}
     options = {
         "rp": {"id": rp_id, "name": "PQMultisig SLH-DSA"},
         "user": {"id": user_id, "name": label, "displayName": f"PQMultisig {label}"},
@@ -689,16 +789,14 @@ def _yubikey_fido2_create_credential(rp_id: str, label: str, *, resident: bool =
             {"type": "public-key", "alg": -8},   # EdDSA
         ],
         "authenticatorSelection": auth_sel,
-        "extensions": {"hmacCreateSecret": True},
+        "extensions": extensions,
     }
     res = client.make_credential(options)
-    ext = getattr(res, "extension_results", None) or {}
-    if not ext.get("hmacCreateSecret"):
+    if not _extract_hmac_created(res):
         raise RuntimeError("Connected FIDO2 authenticator did not enable hmac-secret extension")
-    cred_data = res.attestation_object.auth_data.credential_data
-    if cred_data is None or not cred_data.credential_id:
-        raise RuntimeError("FIDO2 make_credential returned empty credentialId")
-    return bytes(cred_data.credential_id)
+    cred_id = _extract_created_credential_id(res)
+    mc_secret = _extract_hmac_output1_optional(res)
+    return cred_id, mc_secret
 
 
 def _yubikey_fido2_hmac_secret(
@@ -707,6 +805,7 @@ def _yubikey_fido2_hmac_secret(
     *,
     credential_id: Optional[bytes] = None,
     label: Optional[str] = None,
+    pin_cache: Optional[List[str]] = None,
 ) -> bytes:
     """Fetch deterministic 32-byte HMAC-SHA-256 output from YubiKey FIDO2 hmac-secret.
 
@@ -715,7 +814,7 @@ def _yubikey_fido2_hmac_secret(
     """
     if len(salt) != 32:
         raise ValueError("FIDO2 hmac-secret salt must be 32 bytes")
-    client = _yubikey_fido2_client(rp_id)
+    client = _yubikey_fido2_client(rp_id, pin_cache=pin_cache)
     options: Dict[str, Any] = {
         "rpId": rp_id,
         "challenge": os.urandom(32),
@@ -736,12 +835,29 @@ def _yubikey_fido2_hmac_secret(
     return _extract_hmac_output1(assertion)
 
 
-def _yubikey_fido2_try_existing_secret(rp_id: str, label: str, salt: bytes) -> Optional[bytes]:
-    """Check whether a resident credential for `(rp_id, label)` already exists on the YubiKey."""
+def _yubikey_fido2_try_existing_secret(
+    rp_id: str,
+    label: str,
+    salt: bytes,
+    *,
+    pin_cache: Optional[List[str]] = None,
+) -> Optional[bytes]:
+    """Check whether a working hmac-secret resident credential for `(rp_id, label)` already exists."""
     try:
-        return _yubikey_fido2_hmac_secret(rp_id, salt, credential_id=None, label=label)
+        return _yubikey_fido2_hmac_secret(
+            rp_id, salt, credential_id=None, label=label, pin_cache=pin_cache
+        )
     except LookupError:
         return None
+    except RuntimeError as exc:
+        if "did not return a 32-byte hmac-secret output" in str(exc):
+            sys.stderr.write(
+                f"[YUBIKEY] Found incomplete credential for label {label!r} without hmac-secret; "
+                "replacing it cleanly...\n"
+            )
+            sys.stderr.flush()
+            return None
+        raise
     except Exception as exc:
         # CTAP2_ERR_NO_CREDENTIALS (0x2E) or ClientError.DEVICE_INELIGIBLE means none exists yet
         err_str = str(exc).lower()
@@ -958,22 +1074,49 @@ def _cmd_yubikey_init(args: argparse.Namespace) -> None:
         scrypt_salt = _yk_fido2_scrypt_salt(args.label) if use_pp else None
         info = b"PQMultisig:v1:YubiKey:FIDO2:SLH-DSA-SHA2-128s:" + args.label.encode("utf-8")
 
-        if not args.overwrite:
-            existing_secret = _yubikey_fido2_try_existing_secret(args.rp_id, args.label, salt)
-            if existing_secret is not None:
-                pp_existing = _prompt_passphrase(confirm=False, from_stdin=args.passphrase_stdin) if use_pp else None
-                _, existing_pk = _derive_slh_from_seed_material(
-                    existing_secret, salt, info, passphrase=pp_existing, scrypt_salt=scrypt_salt
+        pin_cache: List[str] = []
+        try:
+            if not args.overwrite:
+                sys.stderr.write(
+                    f"[YUBIKEY] Checking for an existing resident credential for label {args.label!r}...\n"
                 )
-                raise RuntimeError(
-                    f"A resident YubiKey credential for label {args.label!r} ALREADY EXISTS on this YubiKey "
-                    f"(publicKey: 0x{existing_pk.hex()}). Refusing to overwrite; pass --overwrite only if "
-                    "you intentionally want to destroy and replace it."
+                sys.stderr.flush()
+                existing_secret = _yubikey_fido2_try_existing_secret(
+                    args.rp_id, args.label, salt, pin_cache=pin_cache
                 )
+                if existing_secret is not None:
+                    pp_existing = (
+                        _prompt_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
+                        if use_pp
+                        else None
+                    )
+                    _, existing_pk = _derive_slh_from_seed_material(
+                        existing_secret, salt, info, passphrase=pp_existing, scrypt_salt=scrypt_salt
+                    )
+                    raise RuntimeError(
+                        f"A resident YubiKey credential for label {args.label!r} ALREADY EXISTS on this YubiKey "
+                        f"(publicKey: 0x{existing_pk.hex()}). Refusing to overwrite; pass --overwrite only if "
+                        "you intentionally want to destroy and replace it."
+                    )
 
-        pp = _prompt_passphrase(confirm=True, from_stdin=args.passphrase_stdin) if use_pp else None
-        cred_id = _yubikey_fido2_create_credential(args.rp_id, args.label, resident=True)
-        hw_secret = _yubikey_fido2_hmac_secret(args.rp_id, salt, credential_id=cred_id)
+            pp = _prompt_passphrase(confirm=True, from_stdin=args.passphrase_stdin) if use_pp else None
+            sys.stderr.write(
+                f"[YUBIKEY] Creating resident hmac-secret credential for label {args.label!r}...\n"
+            )
+            sys.stderr.flush()
+            cred_id, hw_secret = _yubikey_fido2_create_credential(
+                args.rp_id, args.label, resident=True, salt=salt, pin_cache=pin_cache
+            )
+            if hw_secret is None:
+                sys.stderr.write(
+                    f"[YUBIKEY] Deriving post-quantum public key for label {args.label!r}...\n"
+                )
+                sys.stderr.flush()
+                hw_secret = _yubikey_fido2_hmac_secret(
+                    args.rp_id, salt, credential_id=cred_id, pin_cache=pin_cache
+                )
+        finally:
+            pin_cache.clear()
         _, pk = _derive_slh_from_seed_material(
             hw_secret, salt, info, passphrase=pp, scrypt_salt=scrypt_salt
         )
