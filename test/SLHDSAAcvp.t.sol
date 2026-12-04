@@ -130,12 +130,18 @@ contract SLHDSAAcvpTest is Test {
     // =========================================================================
 
     function test_GasStarvation_MustRevertNeverReturnCorruptedBool() public view {
-        // Test multiple tight gas caps strictly below full verification cost (~620k)
-        uint256[5] memory caps = [uint256(50_000), 150_000, 300_000, 450_000, 550_000];
+        // Dynamically measure exact inner staticcall verification cost under the active EVM gas
+        // schedule so this test makes zero hardcoded opcode/precompile gas price assumptions.
+        bytes memory callData = abi.encodeCall(ISLHDSAVerifier.verify, (validPk, validMsg, validCtx, validSig));
+        uint256 g0 = gasleft();
+        (bool fullOk, bytes memory fullRet) = address(optVerifier).staticcall(callData);
+        uint256 fullGas = g0 - gasleft();
+        assertTrue(fullOk);
+        assertTrue(abi.decode(fullRet, (bool)));
+
+        uint256[5] memory caps = [fullGas / 10, fullGas / 4, fullGas / 2, (fullGas * 3) / 4, (fullGas * 9) / 10];
         for (uint256 i = 0; i < caps.length; ++i) {
-            (bool ok,) = address(optVerifier).staticcall{gas: caps[i]}(
-                abi.encodeCall(ISLHDSAVerifier.verify, (validPk, validMsg, validCtx, validSig))
-            );
+            (bool ok,) = address(optVerifier).staticcall{gas: caps[i]}(callData);
             assertFalse(ok, "Gas-starved verifier call MUST revert (OOG)");
         }
     }

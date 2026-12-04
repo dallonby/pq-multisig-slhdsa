@@ -23,6 +23,14 @@ interface IPQMultisigWallet {
         SET_PAUSED           // 8: pause (1) or unpause (0) via full quorum
     }
 
+    /// @notice External call specification signed by multisig participants.
+    /// @dev `minGas` enforces a fork-agnostic floor on remaining execution gas (`gasleft()`)
+    ///      immediately before executing `CALL` — AFTER calldata copy (`calldatacopy`) and dynamic
+    ///      target warming (`extcodesize(target)`, plus EIP-7702 delegation target warming).
+    ///      The wallet hardcodes zero fork-specific opcode prices so immutable deployments remain
+    ///      safe across EVM gas repricings (e.g., Ethereum Glamsterdam EIP-8037/8038/7904/2780)
+    ///      and L2s. Signers select `minGas` for the active chain/fork (including EIP-150
+    ///      forwarding, value-transfer/state-gas headroom, and callee gas). Set `0` to disable.
     struct CallSpec {
         address target;
         uint256 value;

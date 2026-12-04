@@ -2,7 +2,7 @@
 
 A standalone, **zero-ECDSA** post-quantum EVM multisig wallet using **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (Stateless Hash-Based Digital Signature Algorithm, NIST Security Category 1) exclusively for authentication and access control.
 
-Implemented in **two behaviorally identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.28 --via-ir`**, and hardened through a **5-agent adversarial red-team audit** (4 specialist subagents + independent external audit in `reports/`), **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and stateful Foundry invariants:
+Implemented in **two behaviorally identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.28 --via-ir`**, and hardened through a **5-agent adversarial red-team audit** (4 specialist subagents + independent adversarial audit), **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and stateful Foundry invariants:
 
 1. **Clean Solidity POC (Reference Spec)**:
    - `src/poc/SLHDSASha2_128sReference.sol` — textbook, zero-assembly FIPS 205 verifier.
@@ -23,7 +23,7 @@ See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the complete threat matrix 
 - **Strict Cryptographic Domain Separation**: Distinct FIPS 205 Pure SLH-DSA `ctx` strings (`PQMultisig:v1:Proposal`, `Direct`, `Cancel`, `EmergencyPause`, `ERC1271`) + SHA-256 typehashes binding dynamic `block.chainid`, `address(this)`, `signerEpoch`, `proposalId`/nonces, `deadline`, and `actionHash`.
 - **Epoch Invalidation & Slot-Bitmask Deduplication**: Every signer-set or threshold mutation increments `signerEpoch`, atomically invalidating all prior-epoch pending proposals and signatures. Approvals deduplicate by signer slot (`uint64`), neutralizing re-randomized SLH-DSA signature reuse.
 - **Non-Brickable Emergency Pause**: `emergencyPause` halts outgoing calls and EIP-1271 immediately while keeping full-quorum governance (`REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_PAUSED(0)`) live. Always execute `REMOVE_SIGNER`/`REPLACE_SIGNER` **before** `SET_PAUSED(0)` during incident recovery.
-- **EVM Execution Hardening**: Storage reentrancy lock, strict Checks-Effects-Interactions, all-or-nothing atomic revert, post-`calldatacopy` overflow-free EIP-150 `minGas` guard (covering cold target + ETH transfer costs), 1,024-byte capped returnbomb defense, explicit `quorumReached` flag, and OOG-reverting precompile/verifier checks.
+- **EVM Execution Hardening & Fork Resilience (Glamsterdam-Ready)**: Storage reentrancy lock, strict Checks-Effects-Interactions, all-or-nothing atomic revert, fork-agnostic post-`calldatacopy` + dynamic target/EIP-7702 account-warming `minGas` guard with **zero hardcoded opcode gas prices** (resilient to Glamsterdam EIP-8037/8038/7904/2780 repricings and L2 gas schedules), 1,024-byte capped returnbomb defense, explicit `quorumReached` flag, and OOG-reverting precompile/verifier checks.
 - **Hardened Off-Chain CLI & Secret Hygiene**: Atomic `0o600` `O_EXCL | O_NOFOLLOW` keyfile creation, mode enforcement on read, structured anti-blind-signing `sign-action` + digest subcommands, SHA-pinned Gitleaks CI scanning with SHA-256 integrity locks on allowlisted NIST ACVP vectors, and local pre-commit hook.
 
 ## Quick Start

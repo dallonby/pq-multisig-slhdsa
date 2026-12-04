@@ -12,7 +12,8 @@ import {ISLHDSAVerifier} from "../interfaces/ISLHDSAVerifier.sol";
 ///        eliminates single-signer `nextProposalId` front-running DoS on timelocked vaults.
 ///      - Staged `approveCancel` / `approveCancelBatch` scales proposal cancellation up to 64-of-64.
 ///      - Explicit `quorumReached` flag eliminates `readyAt == 0` genesis-timestamp edge cases.
-///      - Post-`calldatacopy`, overflow-free EIP-150 `minGas` guard prevents relayer gas starvation.
+///      - Fork-agnostic post-`calldatacopy`, post-account-warming `minGas` guard with zero
+///        hardcoded opcode gas prices (safe across Glamsterdam EIP-8037/8038/7904/2780 & L2s).
 ///      - Full `Action` emitted in `ProposalCreated` / `DirectExecuted` for watchtower integrity.
 contract PQMultisigWalletPOC is IPQMultisigWallet {
     // =========================================================================
@@ -24,8 +25,6 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     uint64 public constant MAX_EXECUTION_DELAY = 30 days;
     uint256 internal constant MAX_REVERT_BYTES = 1024;
     uint256 internal constant ERC1271_PROOF_STRIDE = 7888; // 32-byte pk + 7856-byte sig
-    uint256 internal constant CALL_OVERHEAD_ZERO_VALUE = 3_100;
-    uint256 internal constant CALL_OVERHEAD_WITH_VALUE = 37_100;
 
     bytes4 internal constant EIP1271_MAGICVALUE = 0x1626ba7e;
     bytes4 internal constant EIP1271_INVALID = 0xffffffff;
@@ -692,8 +691,13 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     }
 
     function _executeExternalCall(uint256 callIndex, CallSpec calldata c) internal {
-        // Copy calldata to memory BEFORE checking gasleft() so memory expansion & copy
-        // costs are already paid before the EIP-150 63/64 forwarded-gas check!
+        // Fork-agnostic minGas guard (zero hardcoded opcode gas prices):
+        // 1. Copy calldata to memory first so memory expansion & copy costs are paid under the
+        //    active fork's gas schedule.
+        // 2. If minGas > 0, dynamically warm `target` (and any EIP-7702 23-byte delegation target)
+        //    so cold account-access costs (EIP-2929, Glamsterdam EIP-8038, etc.) are paid before
+        //    reading gas().
+        // 3. Enforce `gas() >= minGas` right at the warmed CALL site with zero integer overflow.
         address target = c.target;
         uint256 value = c.value;
         uint256 minGas = c.minGas;
@@ -702,23 +706,30 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         bool insufficientGas;
         bool success;
         bytes memory revertData;
-        uint256 overhead = value > 0 ? CALL_OVERHEAD_WITH_VALUE : CALL_OVERHEAD_ZERO_VALUE;
 
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, data.offset, data.length)
 
             if gt(minGas, 0) {
-                let avail := gas()
-                switch gt(avail, overhead)
-                case 0 {
-                    insufficientGas := 1
-                }
-                default {
-                    let rem := sub(avail, overhead)
-                    if lt(sub(rem, shr(6, rem)), minGas) {
-                        insufficientGas := 1
+                let sz := extcodesize(target)
+                if eq(sz, 23) {
+                    extcodecopy(target, 0x00, 0, 23)
+                    let designator := mload(0x00)
+                    if eq(shr(232, designator), 0xef0100) {
+                        // EXTCODEHASH warms the EIP-7702 delegate under EIP-2929 & Glamsterdam
+                        // EIP-8038 and returns a 256-bit hash that optimizers cannot constant-fold
+                        // away (a preimage of bytes32(uint256(1)) is cryptographically unreachable).
+                        if eq(
+                            extcodehash(and(shr(72, designator), 0xffffffffffffffffffffffffffffffffffffffff)),
+                            1
+                        ) {
+                            insufficientGas := 1
+                        }
                     }
+                }
+                if lt(gas(), minGas) {
+                    insufficientGas := 1
                 }
             }
 
