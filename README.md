@@ -8,9 +8,17 @@
 [![Base Mainnet: Verified](https://img.shields.io/badge/Base%20Mainnet-Verified%20on%20Basescan%20%26%20Sourcify-0052ff)](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
 [![Ethereum Mainnet: Verified](https://img.shields.io/badge/Ethereum%20Mainnet-Verified%20on%20Etherscan%20%26%20Sourcify-627eea)](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
 
-A standalone, **zero-ECDSA** post-quantum Ethereum multisig wallet built exclusively on **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (stateless hash-based signatures, formerly SPHINCS+, NIST Category 1 — relying solely on SHA-256).
+## What Is This? (Plain English)
 
-> **Zero ECDSA / Zero `msg.sender` Trust:** `ecrecover` is completely absent. Even if a quantum computer breaks `secp256k1`, an attacker controlling any EOA holds zero permissions in this vault — relayers only pay gas.
+**PQMultisig** is a shared, immutable Ethereum smart-contract vault — similar in concept to a **Safe (Gnosis Safe)** — where an `M-of-N` group of signers (for example, **2 of 3 people** or **3 of 5 devices**) must approve before any ETH, tokens, or contract calls can leave the vault.
+
+- **Why "Post-Quantum"?** Every standard Ethereum wallet (MetaMask, Ledger, Safe) relies on elliptic-curve signatures (`ECDSA / secp256k1`). A sufficiently powerful future quantum computer could derive private keys from public keys and drain standard wallets. **This vault removes ECDSA completely (`ecrecover` is absent).** Instead, it verifies **NIST FIPS 205 (`SLH-DSA-SHA2-128s`, formerly SPHINCS+)** signatures directly on-chain using only **SHA-256** — a hash-based standard designed to remain secure even against quantum computers.
+- **How signing works day-to-day:** Each signer holds a post-quantum key — ideally derived strictly in RAM from a physical **YubiKey** (so no secret key is ever saved to disk). To withdraw funds or change settings, signers inspect the exact transfer details offline, touch their YubiKey to produce a signature file, and **any** normal Ethereum account pays the gas to submit those signatures on-chain (the submitting account has zero permissions).
+- **Built-in safety nets:**
+  - **Immutable:** No admin key, no proxy, no `delegatecall`, no upgrade backdoor.
+  - **Optional Timelock:** e.g. a 24-hour waiting window after quorum is reached before funds actually move.
+  - **Non-Brickable Emergency Pause:** Any `pauseThreshold` signer (e.g. 1 of 3) can freeze outflows immediately if a key is suspected compromised, while full quorum (e.g. 2 of 3) stays live to remove/replace that signer and unpause.
+  - **Lost-Device Recovery:** If one signer loses their YubiKey, the remaining quorum cleanly rotates in a replacement signer via `REPLACE_SIGNER`.
 
 <p align="center">
   <img src="assets/pq-multisig-workflow.gif" alt="PQMultisig YubiKey & Zero-ECDSA Workflow" width="900" />
@@ -68,6 +76,27 @@ At signing time, the CLI prints the complete human-readable transaction payload 
 - **Signer 2:** Air-gapped offline backup (either a YubiKey #3 `--mode chalresp` or an offline encrypted `0600` keyfile)
 
 If a YubiKey is lost or damaged, the remaining 2 signers execute a `REPLACE_SIGNER` governance proposal to rotate in a new YubiKey — no single hardware device is a single point of failure.
+
+### Joining a Vault as a Co-Signer (2 Minutes — No Foundry or ETH Needed)
+
+If someone invited you to be a signer on a vault, you only need `git`, `python3`, and a YubiKey:
+
+```bash
+git clone https://github.com/dallonby/pq-multisig-slhdsa.git ~/pq-multisig-slhdsa
+python3 -m venv ~/.pq-multisig-venv
+~/.pq-multisig-venv/bin/pip install --quiet fido2
+mkdir -p -m 700 ~/pq-vault-keys
+
+# Plug in your YubiKey, enter PIN if set, and touch when prompted:
+~/.pq-multisig-venv/bin/python3 -O ~/pq-multisig-slhdsa/tools/pq_multisig_cli.py yubikey-init \
+  --mode fido2 --label myname --out ~/pq-vault-keys/myname.yk.json
+
+# Verify your YubiKey reproduces the exact same public key:
+~/.pq-multisig-venv/bin/python3 -O ~/pq-multisig-slhdsa/tools/pq_multisig_cli.py yubikey-pubkey \
+  --yubikey ~/pq-vault-keys/myname.yk.json
+```
+
+Share **only** the printed `0x...` `publicKey` with the vault creator, and back up `~/pq-vault-keys/myname.yk.json` (it contains zero secret material — only the non-secret descriptor your YubiKey needs to re-derive the same signer later).
 
 ---
 
