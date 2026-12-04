@@ -614,11 +614,72 @@ def _yubikey_fido2_client(rp_id: str):
         return Fido2Client(dev, origin, user_interaction=_CliInteraction())
 
 
-def _yubikey_fido2_create_credential(rp_id: str, label: str) -> bytes:
-    """Create a FIDO2 credential with hmac-secret enabled and return its credentialId."""
+def _yk_fido2_user_id(label: str) -> bytes:
+    return hashlib.sha256(f"PQMultisig:v1:User:{label}".encode("utf-8")).digest()
+
+
+def _yk_fido2_salt(label: str) -> bytes:
+    return hashlib.sha256(f"PQMultisig:v1:YubiKey:FIDO2:Salt:{label}".encode("utf-8")).digest()
+
+
+def _yk_fido2_scrypt_salt(label: str) -> bytes:
+    return hashlib.sha256(f"PQMultisig:v1:YubiKey:FIDO2:ScryptSalt:{label}".encode("utf-8")).digest()
+
+
+def _yk_chalresp_challenge(label: str) -> bytes:
+    return hashlib.sha256(f"PQMultisig:v1:YubiKey:ChalResp:Challenge:{label}".encode("utf-8")).digest()
+
+
+def _yk_chalresp_scrypt_salt(label: str) -> bytes:
+    return hashlib.sha256(f"PQMultisig:v1:YubiKey:ChalResp:ScryptSalt:{label}".encode("utf-8")).digest()
+
+
+def _extract_hmac_output1(assertion: Any) -> bytes:
+    ext = getattr(assertion, "extension_results", None) or {}
+    hmac_res = ext.get("hmacGetSecret") or {}
+    output1 = hmac_res.get("output1")
+    if not isinstance(output1, (bytes, bytearray)) or len(output1) != 32:
+        raise RuntimeError("FIDO2 authenticator did not return a 32-byte hmac-secret output")
+    return bytes(output1)
+
+
+def _select_resident_assertion_index(assertions: Sequence[Any], label: str) -> int:
+    """Match a discoverable FIDO2 assertion to `label` by user.id or user.name."""
+    if not assertions:
+        raise LookupError(f"No resident FIDO2 credentials found on YubiKey for label {label!r}")
+    expected_uid = _yk_fido2_user_id(label)
+    found_labels: List[str] = []
+    for idx, a in enumerate(assertions):
+        user = getattr(a, "user", None)
+        if isinstance(user, dict):
+            uid = user.get("id")
+            uname = user.get("name")
+            if isinstance(uname, str):
+                found_labels.append(uname)
+            if uid is not None and bytes(uid) == expected_uid:
+                return idx
+            if uname == label:
+                return idx
+    # CTAP2 omits `user` on single-credential responses when UV was not required
+    if len(assertions) == 1 and not getattr(assertions[0], "user", None):
+        return 0
+    raise LookupError(
+        f"No resident YubiKey credential matching label {label!r} "
+        f"(found labels: {found_labels or ['<unnamed>']})"
+    )
+
+
+def _yubikey_fido2_create_credential(rp_id: str, label: str, *, resident: bool = True) -> bytes:
+    """Create a FIDO2 credential (discoverable/resident by default) with hmac-secret enabled."""
     client = _yubikey_fido2_client(rp_id)
-    user_id = hashlib.sha256(f"PQMultisig:v1:User:{label}".encode("utf-8")).digest()
+    user_id = _yk_fido2_user_id(label)
     challenge = os.urandom(32)
+    auth_sel: Dict[str, Any] = {
+        "residentKey": "required" if resident else "discouraged",
+        "userVerification": "preferred",
+    }
+    if resident:
+        auth_sel["requireResidentKey"] = True
     options = {
         "rp": {"id": rp_id, "name": "PQMultisig SLH-DSA"},
         "user": {"id": user_id, "name": label, "displayName": f"PQMultisig {label}"},
@@ -627,10 +688,7 @@ def _yubikey_fido2_create_credential(rp_id: str, label: str) -> bytes:
             {"type": "public-key", "alg": -7},   # ES256
             {"type": "public-key", "alg": -8},   # EdDSA
         ],
-        "authenticatorSelection": {
-            "residentKey": "discouraged",
-            "userVerification": "preferred",
-        },
+        "authenticatorSelection": auth_sel,
         "extensions": {"hmacCreateSecret": True},
     }
     res = client.make_credential(options)
@@ -643,27 +701,56 @@ def _yubikey_fido2_create_credential(rp_id: str, label: str) -> bytes:
     return bytes(cred_data.credential_id)
 
 
-def _yubikey_fido2_hmac_secret(rp_id: str, credential_id: bytes, salt: bytes) -> bytes:
-    """Fetch deterministic 32-byte HMAC-SHA-256 output from YubiKey FIDO2 hmac-secret."""
+def _yubikey_fido2_hmac_secret(
+    rp_id: str,
+    salt: bytes,
+    *,
+    credential_id: Optional[bytes] = None,
+    label: Optional[str] = None,
+) -> bytes:
+    """Fetch deterministic 32-byte HMAC-SHA-256 output from YubiKey FIDO2 hmac-secret.
+
+    When `credential_id` is omitted, discovers the resident credential stored inside the YubiKey
+    for `(rp_id, label)` — requiring ZERO local files on disk.
+    """
     if len(salt) != 32:
         raise ValueError("FIDO2 hmac-secret salt must be 32 bytes")
     client = _yubikey_fido2_client(rp_id)
-    challenge = os.urandom(32)
-    options = {
+    options: Dict[str, Any] = {
         "rpId": rp_id,
-        "challenge": challenge,
-        "allowCredentials": [{"type": "public-key", "id": credential_id}],
+        "challenge": os.urandom(32),
         "userVerification": "preferred",
         "extensions": {"hmacGetSecret": {"salt1": salt}},
     }
+    if credential_id is not None:
+        options["allowCredentials"] = [{"type": "public-key", "id": credential_id}]
     selection = client.get_assertion(options)
-    assertion = selection.get_response(0)
-    ext = getattr(assertion, "extension_results", None) or {}
-    hmac_res = ext.get("hmacGetSecret") or {}
-    output1 = hmac_res.get("output1")
-    if not isinstance(output1, (bytes, bytearray)) or len(output1) != 32:
-        raise RuntimeError("FIDO2 authenticator did not return a 32-byte hmac-secret output")
-    return bytes(output1)
+    if credential_id is not None:
+        assertion = selection.get_response(0)
+    else:
+        if not label:
+            raise ValueError("label is required for zero-file resident credential discovery")
+        assertions = selection.get_assertions()
+        idx = _select_resident_assertion_index(assertions, label)
+        assertion = selection.get_response(idx)
+    return _extract_hmac_output1(assertion)
+
+
+def _yubikey_fido2_try_existing_secret(rp_id: str, label: str, salt: bytes) -> Optional[bytes]:
+    """Check whether a resident credential for `(rp_id, label)` already exists on the YubiKey."""
+    try:
+        return _yubikey_fido2_hmac_secret(rp_id, salt, credential_id=None, label=label)
+    except LookupError:
+        return None
+    except Exception as exc:
+        # CTAP2_ERR_NO_CREDENTIALS (0x2E) or ClientError.DEVICE_INELIGIBLE means none exists yet
+        err_str = str(exc).lower()
+        if "no credentials" in err_str or "0x2e" in err_str or "ineligible" in err_str:
+            return None
+        cause = getattr(exc, "cause", None)
+        if getattr(cause, "code", None) == 0x2E:
+            return None
+        raise
 
 
 def _read_yubikey_descriptor(path: str) -> Dict[str, Any]:
@@ -753,7 +840,9 @@ def _derive_from_yubikey_descriptor(
         hw_secret = hw_provider(desc)
     elif mode == "fido2":
         hw_secret = _yubikey_fido2_hmac_secret(
-            desc["rpId"], _parse_hex(desc["credentialId"]), _parse_hex(desc["salt"], expected_bytes=32)
+            desc["rpId"],
+            _parse_hex(desc["salt"], expected_bytes=32),
+            credential_id=_parse_hex(desc["credentialId"]),
         )
     else:
         hw_secret = _yubikey_chalresp_hw(
@@ -791,7 +880,68 @@ def _derive_from_yubikey_descriptor(
     return sk, pk
 
 
+def _derive_from_yubikey_stateless(
+    label: str,
+    *,
+    mode: str = "fido2",
+    rp_id: str = _YK_DEFAULT_RP_ID,
+    slot: int = 2,
+    require_passphrase: bool = False,
+    passphrase_stdin: bool = False,
+    expected_pubkey: Optional[bytes] = None,
+    hw_provider: Optional[Callable[[str, bytes], bytes]] = None,
+) -> Tuple[bytes, bytes]:
+    """Zero-file YubiKey derivation: discovers resident FIDO2 credential or OTP Slot directly from hardware."""
+    if not _LABEL_RE.fullmatch(label):
+        raise ValueError(f"Invalid --label {label!r} (allowed: 1..64 of A-Za-z0-9._-)")
+
+    if mode == "fido2":
+        salt = _yk_fido2_salt(label)
+        hw_secret = (
+            hw_provider(mode, salt)
+            if hw_provider is not None
+            else _yubikey_fido2_hmac_secret(rp_id, salt, credential_id=None, label=label)
+        )
+        pp = _prompt_passphrase(confirm=False, from_stdin=passphrase_stdin) if require_passphrase else None
+        scrypt_salt = _yk_fido2_scrypt_salt(label) if require_passphrase else None
+        info = b"PQMultisig:v1:YubiKey:FIDO2:SLH-DSA-SHA2-128s:" + label.encode("utf-8")
+        sk, pk = _derive_slh_from_seed_material(
+            hw_secret, salt, info, passphrase=pp, scrypt_salt=scrypt_salt
+        )
+    elif mode == "chalresp":
+        if slot not in (1, 2):
+            raise ValueError("--slot must be 1 or 2")
+        challenge = _yk_chalresp_challenge(label)
+        scrypt_salt = _yk_chalresp_scrypt_salt(label)
+        hw_secret = hw_provider(mode, challenge) if hw_provider is not None else _yubikey_chalresp_hw(slot, challenge)
+        pp = _prompt_passphrase(confirm=False, from_stdin=passphrase_stdin)
+        info = b"PQMultisig:v1:YubiKey:ChalResp:SLH-DSA-SHA2-128s:" + label.encode("utf-8")
+        sk, pk = _derive_slh_from_seed_material(
+            hw_secret, challenge, info, passphrase=pp, scrypt_salt=scrypt_salt
+        )
+    else:
+        raise ValueError(f"Unsupported YubiKey mode: {mode!r}")
+
+    if expected_pubkey is not None and not hmac.compare_digest(pk, expected_pubkey):
+        raise ValueError(
+            f"Derived SLH-DSA public key 0x{pk.hex()} does not match --expected-pubkey 0x{expected_pubkey.hex()} "
+            "(wrong YubiKey, label, or passphrase)"
+        )
+    return sk, pk
+
+
 def _load_signer_credentials(args: argparse.Namespace) -> Tuple[bytes, bytes]:
+    if getattr(args, "yubikey_label", None):
+        exp_pk = _b32(args.expected_pubkey) if getattr(args, "expected_pubkey", None) else None
+        return _derive_from_yubikey_stateless(
+            args.yubikey_label,
+            mode=getattr(args, "yubikey_mode", "fido2"),
+            rp_id=getattr(args, "rp_id", _YK_DEFAULT_RP_ID),
+            slot=getattr(args, "slot", 2),
+            require_passphrase=getattr(args, "require_passphrase", False),
+            passphrase_stdin=getattr(args, "passphrase_stdin", False),
+            expected_pubkey=exp_pk,
+        )
     if getattr(args, "yubikey", None):
         desc = _read_yubikey_descriptor(args.yubikey)
         return _derive_from_yubikey_descriptor(desc, passphrase_stdin=getattr(args, "passphrase_stdin", False))
@@ -801,16 +951,29 @@ def _load_signer_credentials(args: argparse.Namespace) -> Tuple[bytes, bytes]:
 def _cmd_yubikey_init(args: argparse.Namespace) -> None:
     if not _LABEL_RE.fullmatch(args.label):
         raise ValueError(f"Invalid --label {args.label!r} (allowed: 1..64 of A-Za-z0-9._-)")
-    out_path = pathlib.Path(args.out)
 
     if args.mode == "fido2":
-        salt = os.urandom(32)
+        salt = _yk_fido2_salt(args.label)
         use_pp = bool(args.require_passphrase)
-        pp = _prompt_passphrase(confirm=True, from_stdin=args.passphrase_stdin) if use_pp else None
-        scrypt_salt = os.urandom(32) if use_pp else None
-        cred_id = _yubikey_fido2_create_credential(args.rp_id, args.label)
-        hw_secret = _yubikey_fido2_hmac_secret(args.rp_id, cred_id, salt)
+        scrypt_salt = _yk_fido2_scrypt_salt(args.label) if use_pp else None
         info = b"PQMultisig:v1:YubiKey:FIDO2:SLH-DSA-SHA2-128s:" + args.label.encode("utf-8")
+
+        if not args.overwrite:
+            existing_secret = _yubikey_fido2_try_existing_secret(args.rp_id, args.label, salt)
+            if existing_secret is not None:
+                pp_existing = _prompt_passphrase(confirm=False, from_stdin=args.passphrase_stdin) if use_pp else None
+                _, existing_pk = _derive_slh_from_seed_material(
+                    existing_secret, salt, info, passphrase=pp_existing, scrypt_salt=scrypt_salt
+                )
+                raise RuntimeError(
+                    f"A resident YubiKey credential for label {args.label!r} ALREADY EXISTS on this YubiKey "
+                    f"(publicKey: 0x{existing_pk.hex()}). Refusing to overwrite; pass --overwrite only if "
+                    "you intentionally want to destroy and replace it."
+                )
+
+        pp = _prompt_passphrase(confirm=True, from_stdin=args.passphrase_stdin) if use_pp else None
+        cred_id = _yubikey_fido2_create_credential(args.rp_id, args.label, resident=True)
+        hw_secret = _yubikey_fido2_hmac_secret(args.rp_id, salt, credential_id=cred_id)
         _, pk = _derive_slh_from_seed_material(
             hw_secret, salt, info, passphrase=pp, scrypt_salt=scrypt_salt
         )
@@ -833,8 +996,8 @@ def _cmd_yubikey_init(args: argparse.Namespace) -> None:
     else:
         if args.slot not in (1, 2):
             raise ValueError("--slot must be 1 or 2")
-        challenge = os.urandom(32)
-        scrypt_salt = os.urandom(32)
+        challenge = _yk_chalresp_challenge(args.label)
+        scrypt_salt = _yk_chalresp_scrypt_salt(args.label)
         pp = _prompt_passphrase(confirm=True, from_stdin=args.passphrase_stdin)
         hw_secret = _yubikey_chalresp_hw(args.slot, challenge)
         info = b"PQMultisig:v1:YubiKey:ChalResp:SLH-DSA-SHA2-128s:" + args.label.encode("utf-8")
@@ -857,17 +1020,33 @@ def _cmd_yubikey_init(args: argparse.Namespace) -> None:
             "publicKey": "0x" + pk.hex(),
         }
 
-    payload = json.dumps(desc, indent=2) + "\n"
-    _write_keyfile_exclusive(out_path, payload)
-    print(
-        f"Wrote non-secret YubiKey descriptor to {out_path} (mode={args.mode}, ZERO secretKey stored). "
-        f"Public key: {desc['publicKey']}"
-    )
+    if args.out:
+        out_path = pathlib.Path(args.out)
+        _write_keyfile_exclusive(out_path, json.dumps(desc, indent=2) + "\n")
+        print(
+            f"Initialized YubiKey (mode={args.mode}, label={args.label}) & wrote optional descriptor {out_path}. "
+            f"Public key: {desc['publicKey']}"
+        )
+    else:
+        print(
+            f"Initialized YubiKey resident PQ signer (mode={args.mode}, label={args.label}, ZERO files written to disk).\n"
+            f"Public key: {desc['publicKey']}"
+        )
 
 
 def _cmd_yubikey_pubkey(args: argparse.Namespace) -> None:
-    desc = _read_yubikey_descriptor(args.yubikey)
-    _, pk = _derive_from_yubikey_descriptor(desc, passphrase_stdin=args.passphrase_stdin)
+    if args.yubikey:
+        desc = _read_yubikey_descriptor(args.yubikey)
+        _, pk = _derive_from_yubikey_descriptor(desc, passphrase_stdin=args.passphrase_stdin)
+    else:
+        _, pk = _derive_from_yubikey_stateless(
+            args.label,
+            mode=args.mode,
+            rp_id=args.rp_id,
+            slot=args.slot,
+            require_passphrase=args.require_passphrase,
+            passphrase_stdin=args.passphrase_stdin,
+        )
     print("0x" + pk.hex())
 
 
@@ -1247,26 +1426,39 @@ def main() -> None:
 
     p_yk = sub.add_parser(
         "yubikey-init",
-        help="Initialize hardware-backed YubiKey SLH-DSA descriptor (RAM-only derivation, zero secretKey on disk)",
+        help="Initialize resident YubiKey SLH-DSA signer inside hardware (ZERO files on disk required)",
     )
-    p_yk.add_argument("--mode", choices=["fido2", "chalresp"], default="fido2", help="fido2 (HMAC-SHA-256, recommended) or chalresp (OTP Slot 2 + passphrase)")
-    p_yk.add_argument("--out", required=True, help="Output path for non-secret descriptor JSON (e.g. signer0.yk.json)")
-    p_yk.add_argument("--label", default="signer0", help="Signer label bound into HKDF domain separation")
+    p_yk.add_argument("--mode", choices=["fido2", "chalresp"], default="fido2", help="fido2 (discoverable resident HMAC-SHA-256, recommended) or chalresp (OTP Slot 2 + passphrase)")
+    p_yk.add_argument("--label", required=True, help="Short signer label stored on the YubiKey (e.g. tommy, rob, vault0)")
+    p_yk.add_argument("--out", default=None, help="Optional: also save a non-secret descriptor JSON (not required for signing)")
     p_yk.add_argument("--rp-id", default=_YK_DEFAULT_RP_ID, help="FIDO2 Relying Party ID (mode=fido2)")
     p_yk.add_argument("--slot", type=int, default=2, choices=[1, 2], help="YubiKey OTP slot (mode=chalresp, default=2)")
     p_yk.add_argument("--require-passphrase", action="store_true", help="Also mix a scrypt passphrase in mode=fido2 (always enabled for chalresp)")
     p_yk.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin instead of interactive prompt")
+    p_yk.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing resident credential for this label on the YubiKey")
     p_yk.set_defaults(func=_cmd_yubikey_init)
 
-    p_ykpk = sub.add_parser("yubikey-pubkey", help="Re-derive and verify SLH-DSA publicKey from a YubiKey descriptor")
-    p_ykpk.add_argument("--yubikey", required=True, help="Path to YubiKey descriptor JSON (*.yk.json)")
+    p_ykpk = sub.add_parser("yubikey-pubkey", help="Derive and print SLH-DSA publicKey directly from a YubiKey (zero local files)")
+    ykpk_src = p_ykpk.add_mutually_exclusive_group(required=True)
+    ykpk_src.add_argument("--label", help="Signer label stored on the YubiKey (zero-file mode)")
+    ykpk_src.add_argument("--yubikey", help="Optional legacy descriptor JSON (*.yk.json)")
+    p_ykpk.add_argument("--mode", choices=["fido2", "chalresp"], default="fido2")
+    p_ykpk.add_argument("--rp-id", default=_YK_DEFAULT_RP_ID)
+    p_ykpk.add_argument("--slot", type=int, default=2, choices=[1, 2])
+    p_ykpk.add_argument("--require-passphrase", action="store_true")
     p_ykpk.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin")
     p_ykpk.set_defaults(func=_cmd_yubikey_pubkey)
 
     p_sign = sub.add_parser("sign", help="Sign a precomputed 32-byte digest with a wallet context")
     sign_src = p_sign.add_mutually_exclusive_group(required=True)
+    sign_src.add_argument("--yubikey-label", help="Zero-file resident YubiKey signer label (e.g. tommy)")
+    sign_src.add_argument("--yubikey", help="Optional YubiKey descriptor JSON (*.yk.json)")
     sign_src.add_argument("--keyfile", help="Path to 0600 plaintext keyfile JSON")
-    sign_src.add_argument("--yubikey", help="Path to non-secret YubiKey descriptor JSON (*.yk.json)")
+    p_sign.add_argument("--yubikey-mode", choices=["fido2", "chalresp"], default="fido2")
+    p_sign.add_argument("--rp-id", default=_YK_DEFAULT_RP_ID)
+    p_sign.add_argument("--slot", type=int, default=2, choices=[1, 2])
+    p_sign.add_argument("--require-passphrase", action="store_true")
+    p_sign.add_argument("--expected-pubkey", default=None, help="Optional 0x... bytes32 pubkey check before signing")
     p_sign.add_argument("--passphrase-stdin", action="store_true", help="Read YubiKey passphrase from stdin")
     p_sign.add_argument("--digest", required=True)
     p_sign.add_argument("--context", choices=list(CTX_MAP.keys()), required=True)
@@ -1275,8 +1467,14 @@ def main() -> None:
 
     p_sa = sub.add_parser("sign-action", help="Compute digest from structured Action JSON and sign (anti-blind-signing)")
     sa_src = p_sa.add_mutually_exclusive_group(required=True)
+    sa_src.add_argument("--yubikey-label", help="Zero-file resident YubiKey signer label (e.g. tommy)")
+    sa_src.add_argument("--yubikey", help="Optional YubiKey descriptor JSON (*.yk.json)")
     sa_src.add_argument("--keyfile", help="Path to 0600 plaintext keyfile JSON")
-    sa_src.add_argument("--yubikey", help="Path to non-secret YubiKey descriptor JSON (*.yk.json)")
+    p_sa.add_argument("--yubikey-mode", choices=["fido2", "chalresp"], default="fido2")
+    p_sa.add_argument("--rp-id", default=_YK_DEFAULT_RP_ID)
+    p_sa.add_argument("--slot", type=int, default=2, choices=[1, 2])
+    p_sa.add_argument("--require-passphrase", action="store_true")
+    p_sa.add_argument("--expected-pubkey", default=None, help="Optional 0x... bytes32 pubkey check before signing")
     p_sa.add_argument("--passphrase-stdin", action="store_true", help="Read YubiKey passphrase from stdin")
     p_sa.add_argument("--action-file", required=True)
     p_sa.add_argument("--mode", choices=["proposal", "direct"], required=True)

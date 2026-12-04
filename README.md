@@ -55,29 +55,31 @@ Both `SLHDSASha2_128sOptimized` and `PQMultisigFactory` are **100% stateless, im
 
 ---
 
-## YubiKey Hardware-Backed Post-Quantum Signing (Zero Secret Key on Disk)
+## YubiKey Hardware-Backed Post-Quantum Signing (Zero Local Files on Disk)
 
-Current YubiKeys do not execute FIPS 205 `SLH-DSA` inside their secure element — **but `tools/pq_multisig_cli.py` uses your YubiKey as a hardware-backed post-quantum key derivation engine so your SLH-DSA `secretKey` NEVER touches disk.**
+Current YubiKeys do not execute FIPS 205 `SLH-DSA` inside their secure element — **but `tools/pq_multisig_cli.py` stores a discoverable (resident) FIDO2 `hmac-secret` credential directly inside the YubiKey itself, so you need ZERO local files on disk (no keyfiles, no metadata JSONs, nothing to back up or corrupt).**
 
-At signing time, the CLI prints the complete human-readable transaction payload **first**, prompts for your **YubiKey PIN + physical touch**, derives the 48-byte FIPS 205 seed strictly in RAM via **RFC 5869 `HKDF-SHA-512`**, verifies the derived `publicKey` matches your descriptor, produces and self-verifies the 7,856-byte signature, and zeroizes temporary buffers on exit.
+Plug your YubiKey into **any computer** — even a brand-new laptop years from now — and pass your short label (e.g. `--yubikey-label rob`). The CLI prints the complete human-readable transaction payload **first**, prompts for your **YubiKey PIN + physical touch**, discovers the resident credential directly off the hardware, derives the 48-byte FIPS 205 seed strictly in RAM via **RFC 5869 `HKDF-SHA-512`**, produces and self-verifies the 7,856-byte signature, and zeroizes temporary buffers on exit.
 
-### Two Post-Quantum-Safe YubiKey Modes
+### Two Zero-File Post-Quantum-Safe YubiKey Modes
 
-| Mode | Hardware Primitive | Passphrase | Disk File (`*.yk.json`) | Best For |
+| Mode | Hardware Primitive | Passphrase | Local Files Required | Best For |
 |---|---|---|---|---|
-| **`fido2` (Recommended)** | FIDO2 `hmac-secret` (**256-bit HMAC-SHA-256**, 128-bit PQ Grover strength) + PIN + touch | Optional (`--require-passphrase`) | Non-secret metadata only (`credentialId`, `salt`, `publicKey`) | Daily / cold-storage 2-of-3 across separate YubiKeys (`pip install fido2`) |
-| **`chalresp`** | OTP Slot 2 **HMAC-SHA1** + **mandatory `scrypt` passphrase** (≥12 chars, `N=32768`) | **Mandatory** (lifts 160-bit HMAC-SHA1 to full ≥128-bit PQ) | Non-secret metadata only (`slot`, `challenge`, `scryptSalt`, `publicKey`) | **Zero ECC even over local USB** + clonable spare backup YubiKey (`brew install ykman`) |
+| **`fido2` (Default & Recommended)** | Resident FIDO2 `hmac-secret` (**256-bit HMAC-SHA-256**, 128-bit PQ Grover strength) + PIN + touch | Optional (`--require-passphrase`) | **None (`0` files)** — credential lives inside the YubiKey | Daily / cold-storage 2-of-3 across separate YubiKeys (`pip install fido2`) |
+| **`chalresp`** | OTP Slot 2 **HMAC-SHA1** + **mandatory `scrypt` passphrase** (≥12 chars, `N=32768`) | **Mandatory** (lifts 160-bit HMAC-SHA1 to full ≥128-bit PQ) | **None (`0` files)** — deterministic challenge from `--label` | **Zero ECC even over local USB** + clonable spare backup YubiKey (`brew install ykman`) |
 
 > **Why we intentionally avoid PIV / `age-plugin-yubikey`:** PIV encryption wraps keys using classical P-256 / RSA, reintroducing harvest-now-decrypt-later exposure if an encrypted file is stolen. Both modes above rely purely on symmetric MACs (`HMAC-SHA-256` / `HMAC-SHA1` + `scrypt` + `HKDF-SHA-512`).
+>
+> **Safety guard:** Running `yubikey-init --label <name>` twice on the same YubiKey detects the existing resident credential and **refuses to overwrite it** (unless `--overwrite` is explicitly passed). Setting a FIDO2 PIN on your YubiKey is strongly recommended for physical theft protection.
 
 **Recommended 2-of-3 hardware redundancy layout:**
-- **Signer 0:** YubiKey #1 (`--mode fido2`, PIN + touch)
-- **Signer 1:** YubiKey #2 (`--mode fido2`, PIN + touch)
-- **Signer 2:** Air-gapped offline backup (either a YubiKey #3 `--mode chalresp` or an offline encrypted `0600` keyfile)
+- **Signer 0:** YubiKey #1 (`yubikey-init --label signer0`, FIDO2 PIN + touch — zero files)
+- **Signer 1:** YubiKey #2 (`yubikey-init --label signer1`, FIDO2 PIN + touch — zero files)
+- **Signer 2:** YubiKey #3 (`yubikey-init --label signer2`, stored in a separate physical location — zero files)
 
-If a YubiKey is lost or damaged, the remaining 2 signers execute a `REPLACE_SIGNER` governance proposal to rotate in a new YubiKey — no single hardware device is a single point of failure.
+If a YubiKey is lost or damaged, the remaining 2 signers execute a `REPLACE_SIGNER` governance proposal to rotate in a new YubiKey — no single hardware device is a single point of failure, and there are zero local files to lose or corrupt.
 
-### Joining a Vault as a Co-Signer (2 Minutes — No Foundry or ETH Needed)
+### Joining a Vault as a Co-Signer (2 Minutes — No Foundry, No ETH, Zero Local Files)
 
 If someone invited you to be a signer on a vault, you only need `git`, `python3`, and a YubiKey:
 
@@ -85,18 +87,17 @@ If someone invited you to be a signer on a vault, you only need `git`, `python3`
 git clone https://github.com/dallonby/pq-multisig-slhdsa.git ~/pq-multisig-slhdsa
 python3 -m venv ~/.pq-multisig-venv
 ~/.pq-multisig-venv/bin/pip install --quiet fido2
-mkdir -p -m 700 ~/pq-vault-keys
 
-# Plug in your YubiKey, enter PIN if set, and touch when prompted:
+# Plug in your YubiKey, enter PIN if set, and touch when prompted (writes ZERO files to disk):
 ~/.pq-multisig-venv/bin/python3 -O ~/pq-multisig-slhdsa/tools/pq_multisig_cli.py yubikey-init \
-  --mode fido2 --label myname --out ~/pq-vault-keys/myname.yk.json
+  --label myname
 
-# Verify your YubiKey reproduces the exact same public key:
+# Sanity check — touch your YubiKey once more to confirm it reproduces the exact same public key:
 ~/.pq-multisig-venv/bin/python3 -O ~/pq-multisig-slhdsa/tools/pq_multisig_cli.py yubikey-pubkey \
-  --yubikey ~/pq-vault-keys/myname.yk.json
+  --label myname
 ```
 
-Share **only** the printed `0x...` `publicKey` with the vault creator, and back up `~/pq-vault-keys/myname.yk.json` (it contains zero secret material — only the non-secret descriptor your YubiKey needs to re-derive the same signer later).
+Send **only** the printed `0x...` `publicKey` to the vault creator. You don't need to save or back up any file — just remember your short `--label` (and your YubiKey PIN).
 
 ---
 
@@ -137,16 +138,16 @@ python3 -O tools/verify_acvp.py
 
 #### Step 1 — Initialize Your 3 Post-Quantum Signers
 
-**Option A — YubiKey FIDO2 (Recommended, zero secret on disk):**
+**Option A — Zero-File Resident YubiKeys (Recommended — nothing stored on disk):**
 ```bash
-# Plug in YubiKey #1 -> creates non-secret signer0.yk.json and prints 32-byte publicKey
-python3 -O tools/pq_multisig_cli.py yubikey-init --mode fido2 --label signer0 --out signer0.yk.json
+# Plug in YubiKey #1 -> stores resident credential inside YubiKey, prints 32-byte publicKey
+python3 -O tools/pq_multisig_cli.py yubikey-init --label signer0
 
 # Swap to YubiKey #2
-python3 -O tools/pq_multisig_cli.py yubikey-init --mode fido2 --label signer1 --out signer1.yk.json
+python3 -O tools/pq_multisig_cli.py yubikey-init --label signer1
 
-# Signer #3 backup (YubiKey #3 via chalresp + passphrase, OR air-gapped keyfile below)
-python3 -O tools/pq_multisig_cli.py yubikey-init --mode chalresp --slot 2 --label signer2 --out signer2.yk.json
+# Swap to YubiKey #3 (or use --mode chalresp --slot 2 for a clonable spare YubiKey)
+python3 -O tools/pq_multisig_cli.py yubikey-init --label signer2
 ```
 
 **Option B — Air-Gapped Plaintext Keyfiles (`0600`, `O_EXCL | O_NOFOLLOW`, zero pip deps):**
@@ -156,7 +157,7 @@ python3 -O tools/pq_multisig_cli.py keygen --out signer1.json
 python3 -O tools/pq_multisig_cli.py keygen --out signer2.json
 ```
 
-Record the three 32-byte public keys as `PK0`, `PK1`, `PK2` (and verify any YubiKey descriptor anytime with `python3 -O tools/pq_multisig_cli.py yubikey-pubkey --yubikey signer0.yk.json`).
+Record the three 32-byte public keys as `PK0`, `PK1`, `PK2` (and verify any YubiKey anytime on any machine with `python3 -O tools/pq_multisig_cli.py yubikey-pubkey --label signer0`).
 
 #### Step 2 — Set the Shared Verifier & Factory (Skip Deployment on Ethereum & Base!)
 
@@ -235,7 +236,7 @@ Create `withdraw.json` (amounts in wei; use `"minPreCallGas": 0` for plain EOA t
 }
 ```
 
-Collect **2 post-quantum signatures** offline (swap `--yubikey signer0.yk.json` for `--keyfile signer0.json` if using keyfiles). The CLI prints every field (`target`, `value`, `minPreCallGas`, `data`, `deadline`, `salt`) **before** asking you to touch your YubiKey:
+Collect **2 post-quantum signatures** offline (swap `--yubikey-label signer0` for `--keyfile signer0.json` if using keyfiles). The CLI prints every field (`target`, `value`, `minPreCallGas`, `data`, `deadline`, `salt`) **before** asking you to touch your YubiKey:
 
 ```bash
 export CHAIN_ID=1
@@ -243,15 +244,15 @@ export EPOCH=$(cast call "$WALLET" "signerEpoch()(uint64)" --rpc-url "$RPC_URL")
 export DEADLINE=$(( $(date +%s) + 604800 ))   # 7 days (must exceed executionDelay!)
 export PROP_SALT="0x$(openssl rand -hex 32)"
 
-# Signer 0 (YubiKey #1):
+# Signer 0 (YubiKey #1 — zero local files):
 python3 -O tools/pq_multisig_cli.py sign-action \
-  --yubikey signer0.yk.json --action-file withdraw.json --mode proposal \
+  --yubikey-label signer0 --action-file withdraw.json --mode proposal \
   --chain-id "$CHAIN_ID" --wallet "$WALLET" --epoch "$EPOCH" \
   --deadline "$DEADLINE" --salt "$PROP_SALT" > proof0.json
 
 # Signer 1 (YubiKey #2 — exact same withdraw.json, DEADLINE, and PROP_SALT):
 python3 -O tools/pq_multisig_cli.py sign-action \
-  --yubikey signer1.yk.json --action-file withdraw.json --mode proposal \
+  --yubikey-label signer1 --action-file withdraw.json --mode proposal \
   --chain-id "$CHAIN_ID" --wallet "$WALLET" --epoch "$EPOCH" \
   --deadline "$DEADLINE" --salt "$PROP_SALT" > proof1.json
 ```
@@ -309,10 +310,10 @@ cast send "$WALLET" \
 
 | Command | Purpose |
 |---|---|
-| `yubikey-init` | Initialize non-secret YubiKey descriptor (`--mode fido2` or `--mode chalresp`, zero `secretKey` on disk) |
-| `yubikey-pubkey` | Re-derive & verify 32-byte SLH-DSA public key from YubiKey descriptor |
+| `yubikey-init` | Initialize resident YubiKey SLH-DSA signer inside hardware (`--mode fido2` or `--mode chalresp`, **zero files on disk**) |
+| `yubikey-pubkey` | Derive & print 32-byte SLH-DSA public key directly from YubiKey (`--label <name>`, zero files) |
 | `keygen` | Generate `0600` `O_EXCL \| O_NOFOLLOW` plaintext keyfile (for air-gapped backups) |
-| `sign-action` | Validate Action JSON, print full human-readable summary, and sign (`--yubikey` or `--keyfile`) |
+| `sign-action` | Validate Action JSON, print full human-readable summary, and sign (`--yubikey-label` or `--keyfile`) |
 | `sign` / `verify` | Sign or verify any 32-byte domain digest (`proposal`, `direct`, `cancel`, `pause`, `erc1271`) |
 | `build-calldata` | Pure-stdlib ABI encoder for all 9 wallet entrypoints (`propose`, `approve`, `approve-batch`, `execute-proposal`, `approve-cancel`, `approve-cancel-batch`, `cancel-proposal`, `execute-direct`, `emergency-pause`) |
 | `domain` / `hash-action` / `digest-*` | Offline SHA-256 domain & digest calculators (100% parity with Solidity) |
