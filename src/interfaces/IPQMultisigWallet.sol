@@ -49,7 +49,10 @@ interface IPQMultisigWallet {
         uint64 deadline;
         uint64 readyAt;
         uint64 approvalMask;
+        uint64 cancelMask;
         uint8 approvalCount;
+        uint8 cancelCount;
+        bool quorumReached;
         bool executed;
         bool canceled;
     }
@@ -60,23 +63,29 @@ interface IPQMultisigWallet {
 
     event EthReceived(address indexed sender, uint256 amount);
     event ProposalCreated(
-        uint64 indexed proposalId,
+        bytes32 indexed proposalId,
         uint64 indexed epoch,
         bytes32 indexed actionHash,
-        ProposalKind kind,
         uint64 deadline,
-        bytes32 proposerPubKey
+        bytes32 proposerPubKey,
+        Action action
     );
     event ProposalApproved(
-        uint64 indexed proposalId,
+        bytes32 indexed proposalId,
         uint64 indexed epoch,
         bytes32 indexed signerPubKey,
         uint8 approvalCount,
         uint64 readyAt
     );
-    event ProposalExecuted(uint64 indexed proposalId, uint64 indexed epoch, bytes32 indexed actionHash);
-    event ProposalCanceled(uint64 indexed proposalId, uint64 indexed epoch);
-    event DirectExecuted(uint64 indexed directNonce, uint64 indexed epoch, bytes32 indexed actionHash);
+    event ProposalExecuted(bytes32 indexed proposalId, uint64 indexed epoch, bytes32 indexed actionHash);
+    event ProposalCancelApproved(
+        bytes32 indexed proposalId,
+        uint64 indexed epoch,
+        bytes32 indexed signerPubKey,
+        uint8 cancelCount
+    );
+    event ProposalCanceled(bytes32 indexed proposalId, uint64 indexed epoch);
+    event DirectExecuted(uint64 indexed directNonce, uint64 indexed epoch, bytes32 indexed actionHash, Action action);
     event SignerAdded(bytes32 indexed pubKey, uint8 slot, uint64 newEpoch);
     event SignerRemoved(bytes32 indexed pubKey, uint8 slot, uint64 newEpoch);
     event SignerReplaced(bytes32 indexed oldPubKey, bytes32 indexed newPubKey, uint8 slot, uint64 newEpoch);
@@ -105,7 +114,6 @@ interface IPQMultisigWallet {
     error InvalidAction();
     error CallToSelfForbidden();
     error ZeroTargetForbidden();
-    error UnexpectedProposalId();
     error ProposalNotFound();
     error ProposalAlreadyExecuted();
     error ProposalAlreadyCanceled();
@@ -113,6 +121,7 @@ interface IPQMultisigWallet {
     error DeadlineExpired();
     error ZeroDeadline();
     error AlreadyApproved();
+    error AlreadyApprovedCancel();
     error InsufficientApprovals();
     error TimelockNotElapsed();
     error TimelockActive();
@@ -135,23 +144,27 @@ interface IPQMultisigWallet {
     function activeSlotMask() external view returns (uint64);
     function paused() external view returns (bool);
     function executionDelay() external view returns (uint64);
-    function nextProposalId() external view returns (uint64);
     function directNonce() external view returns (uint64);
     function pauseNonce() external view returns (uint64);
 
     function isSigner(bytes32 pubKey) external view returns (bool);
     function signerSlotOf(bytes32 pubKey) external view returns (bool active, uint8 slot);
     function getSigners() external view returns (bytes32[] memory);
-    function getProposal(uint64 proposalId) external view returns (ProposalView memory);
-    function hasApproved(uint64 proposalId, bytes32 pubKey) external view returns (bool);
+    function getProposal(bytes32 proposalId) external view returns (ProposalView memory);
+    function hasApproved(bytes32 proposalId, bytes32 pubKey) external view returns (bool);
+    function hasApprovedCancel(bytes32 proposalId, bytes32 pubKey) external view returns (bool);
 
     // =========================================================================
-    // Digest Helpers (SHA-256 + Domain Separation)
+    // Digest & Content-Addressed Proposal ID Helpers (SHA-256 + Domain Separation)
     // =========================================================================
 
     function domainSeparator() external view returns (bytes32);
     function hashAction(Action calldata action) external view returns (bytes32);
-    function proposalDigest(uint64 epoch, uint64 proposalId, bytes32 actionHash, uint64 deadline)
+    function computeProposalId(uint64 epoch, bytes32 actionHash, uint64 deadline, bytes32 salt)
+        external
+        view
+        returns (bytes32);
+    function proposalDigest(uint64 epoch, bytes32 proposalId, bytes32 actionHash, uint64 deadline)
         external
         view
         returns (bytes32);
@@ -159,28 +172,29 @@ interface IPQMultisigWallet {
         external
         view
         returns (bytes32);
-    function cancelDigest(uint64 epoch, uint64 proposalId, uint64 deadline) external view returns (bytes32);
+    function cancelDigest(uint64 epoch, bytes32 proposalId) external view returns (bytes32);
     function pauseDigest(uint64 epoch, uint64 nonce, uint64 deadline) external view returns (bytes32);
     function erc1271Digest(uint64 epoch, bytes32 hash) external view returns (bytes32);
 
     // =========================================================================
-    // Staged Multisig Flow (Arbitrary Quorum + Timelock Compatible)
+    // Staged Multisig Flow (Front-Run-Immune, Arbitrary Quorum <= 64, Timelock-Safe)
     // =========================================================================
 
-    function propose(
-        uint64 expectedProposalId,
-        Action calldata action,
-        uint64 deadline,
-        SignerProof calldata proposerProof
-    ) external returns (uint64 proposalId);
+    function propose(bytes32 salt, Action calldata action, uint64 deadline, SignerProof calldata proposerProof)
+        external
+        returns (bytes32 proposalId);
 
-    function approve(uint64 proposalId, SignerProof calldata proof) external;
+    function approve(bytes32 proposalId, SignerProof calldata proof) external;
 
-    function approveBatch(uint64 proposalId, SignerProof[] calldata proofs) external;
+    function approveBatch(bytes32 proposalId, SignerProof[] calldata proofs) external;
 
-    function executeProposal(uint64 proposalId, Action calldata action) external;
+    function executeProposal(bytes32 proposalId, Action calldata action) external;
 
-    function cancelProposal(uint64 proposalId, uint64 deadline, SignerProof[] calldata proofs) external;
+    function approveCancel(bytes32 proposalId, SignerProof calldata proof) external;
+
+    function approveCancelBatch(bytes32 proposalId, SignerProof[] calldata proofs) external;
+
+    function cancelProposal(bytes32 proposalId, SignerProof[] calldata proofs) external;
 
     // =========================================================================
     // Single-Transaction Atomic Flow & Emergency Circuit Breaker

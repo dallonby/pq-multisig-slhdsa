@@ -2,12 +2,18 @@
 pragma solidity ^0.8.28;
 
 import {ISLHDSAVerifier} from "./interfaces/ISLHDSAVerifier.sol";
+import {IPQMultisigWallet} from "./interfaces/IPQMultisigWallet.sol";
 import {PQMultisigWalletOptimized} from "./optimized/PQMultisigWalletOptimized.sol";
 
 /// @title PQMultisigFactory
 /// @notice Deterministic CREATE2 factory for deploying immutable zero-ECDSA SLH-DSA-SHA2-128s
 ///         multisig wallets (`PQMultisigWalletOptimized`).
+/// @dev Validates wallet configuration invariants inside `predictAddress` as well as `deployWallet`
+///      so callers cannot pre-fund counterfactual addresses for undeployable parameters.
 contract PQMultisigFactory {
+    uint8 internal constant MAX_SIGNERS = 64;
+    uint64 internal constant MAX_EXECUTION_DELAY = 30 days;
+
     event WalletDeployed(
         address indexed wallet,
         address indexed verifier,
@@ -26,6 +32,9 @@ contract PQMultisigFactory {
         uint64 executionDelay,
         bytes32 userSalt
     ) external returns (address wallet) {
+        _validateConfig(verifier, initialSigners, threshold, pauseThreshold, executionDelay);
+        if (address(verifier).code.length == 0) revert IPQMultisigWallet.InvalidVerifier();
+
         bytes32 salt = _deriveSalt(verifier, initialSigners, threshold, pauseThreshold, executionDelay, userSalt);
         wallet = address(
             new PQMultisigWalletOptimized{salt: salt}(
@@ -35,7 +44,7 @@ contract PQMultisigFactory {
         emit WalletDeployed(wallet, address(verifier), salt, threshold, pauseThreshold, executionDelay);
     }
 
-    /// @notice Predict the deterministic CREATE2 address for a wallet configuration.
+    /// @notice Predict the deterministic CREATE2 address for a validated wallet configuration.
     function predictAddress(
         ISLHDSAVerifier verifier,
         bytes32[] calldata initialSigners,
@@ -44,13 +53,44 @@ contract PQMultisigFactory {
         uint64 executionDelay,
         bytes32 userSalt
     ) external view returns (address predicted) {
+        _validateConfig(verifier, initialSigners, threshold, pauseThreshold, executionDelay);
+
         bytes32 salt = _deriveSalt(verifier, initialSigners, threshold, pauseThreshold, executionDelay, userSalt);
-        bytes memory initCode = abi.encodePacked(
+        bytes memory initCode = bytes.concat(
             type(PQMultisigWalletOptimized).creationCode,
             abi.encode(verifier, initialSigners, threshold, pauseThreshold, executionDelay)
         );
         bytes32 initHash = keccak256(initCode);
         predicted = address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, initHash)))));
+    }
+
+    function _validateConfig(
+        ISLHDSAVerifier verifier,
+        bytes32[] calldata initialSigners,
+        uint8 threshold,
+        uint8 pauseThreshold,
+        uint64 executionDelay
+    ) internal pure {
+        if (address(verifier) == address(0)) revert IPQMultisigWallet.InvalidVerifier();
+        uint256 count = initialSigners.length;
+        if (count == 0 || count > MAX_SIGNERS) revert IPQMultisigWallet.InvalidSignerSet();
+        if (threshold == 0 || threshold > count) revert IPQMultisigWallet.InvalidThreshold();
+        if (pauseThreshold == 0 || pauseThreshold > threshold) revert IPQMultisigWallet.InvalidPauseThreshold();
+        if (executionDelay > MAX_EXECUTION_DELAY) revert IPQMultisigWallet.InvalidExecutionDelay();
+
+        for (uint256 i = 0; i < count;) {
+            bytes32 pk = initialSigners[i];
+            if (pk == bytes32(0)) revert IPQMultisigWallet.ZeroPubKey();
+            for (uint256 j = i + 1; j < count;) {
+                if (initialSigners[j] == pk) revert IPQMultisigWallet.DuplicateSigner();
+                unchecked {
+                    ++j;
+                }
+            }
+            unchecked {
+                ++i;
+            }
+        }
     }
 
     function _deriveSalt(

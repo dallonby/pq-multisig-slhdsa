@@ -14,10 +14,17 @@ __pycache__/
 .idea/
 .vscode/
 
-# Secrets & local keyfiles (NEVER commit)
+# Secrets, keystores & local keyfiles (NEVER commit)
 .env
 .env.*
+*.env
+.envrc
 *.key
 *.pem
+*.sk
+keystore/
+UTC--*
 signer*.json
 keypair*.json
+mnemonic*.txt
+seed*.txt

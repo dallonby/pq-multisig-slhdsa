@@ -24,8 +24,10 @@ def test_keygen() -> int:
                 bytes.fromhex(t["skPrf"]),
                 bytes.fromhex(t["pkSeed"]),
             )
-            assert sk.hex().upper() == t["sk"].upper(), f"keyGen tcId={t['tcId']} sk mismatch"
-            assert pk.hex().upper() == t["pk"].upper(), f"keyGen tcId={t['tcId']} pk mismatch"
+            if sk.hex().upper() != t["sk"].upper():
+                raise RuntimeError(f"keyGen tcId={t['tcId']} sk mismatch")
+            if pk.hex().upper() != t["pk"].upper():
+                raise RuntimeError(f"keyGen tcId={t['tcId']} pk mismatch")
             passed += 1
     print(f"[PASS] NIST ACVP keyGen: {passed}/{passed}")
     return passed
@@ -48,9 +50,10 @@ def test_sigver() -> int:
                 actual = slh.slh_verify(msg, sig, ctx, pk)
             else:
                 actual = slh.slh_verify_internal(msg, sig, pk)
-            assert actual == expected, (
-                f"sigVer tgId={g['tgId']} tcId={t['tcId']} expected={expected} actual={actual}"
-            )
+            if actual != expected:
+                raise RuntimeError(
+                    f"sigVer tgId={g['tgId']} tcId={t['tcId']} expected={expected} actual={actual}"
+                )
             passed += 1
     print(f"[PASS] NIST ACVP sigVer (external/pure + internal): {passed}/{passed}")
     return passed
@@ -72,11 +75,14 @@ def test_siggen() -> int:
             if iface == "external":
                 ctx = bytes.fromhex(t.get("context", ""))
                 actual_sig = slh.slh_sign(msg, ctx, sk, addrnd=addrnd, hedged=not det)
-                assert slh.slh_verify(msg, actual_sig, ctx, sk[32:64])
+                if not slh.slh_verify(msg, actual_sig, ctx, sk[32:64]):
+                    raise RuntimeError(f"sigGen self-verify failed tgId={g['tgId']} tcId={t['tcId']}")
             else:
                 actual_sig = slh.slh_sign_internal(msg, sk, addrnd=addrnd)
-                assert slh.slh_verify_internal(msg, actual_sig, sk[32:64])
-            assert actual_sig == expected_sig, f"sigGen tgId={g['tgId']} tcId={t['tcId']} sig mismatch"
+                if not slh.slh_verify_internal(msg, actual_sig, sk[32:64]):
+                    raise RuntimeError(f"sigGen internal self-verify failed tgId={g['tgId']} tcId={t['tcId']}")
+            if actual_sig != expected_sig:
+                raise RuntimeError(f"sigGen tgId={g['tgId']} tcId={t['tcId']} sig mismatch")
             passed += 1
     print(f"[PASS] NIST ACVP sigGen (external/pure + internal, det + hedged): {passed}/{passed}")
     return passed

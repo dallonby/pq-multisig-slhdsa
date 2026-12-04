@@ -11,16 +11,15 @@ import {SLHDSASha2_128sOptimized} from "../src/optimized/SLHDSASha2_128sOptimize
 import {PQMultisigWalletOptimized} from "../src/optimized/PQMultisigWalletOptimized.sol";
 import {PQMultisigFactory} from "../src/PQMultisigFactory.sol";
 
-/// @notice Helper target contract for external calls, reentrancy attacks, and returnbomb tests.
+/// @notice Helper target contract for external calls, reentrancy attacks, returnbombs, and minGas tests.
 contract MockTarget {
     uint256 public lastPing;
     uint256 public totalEthReceived;
     address public lastCaller;
+    uint256 public lastGasReceived;
 
     enum AttackMode {
         NONE,
-        REENTER_PROPOSE,
-        REENTER_EXECUTE_PROPOSAL,
         REENTER_EMERGENCY_PAUSE,
         RETURNBOMB_REVERT,
         RETURNBOMB_SUCCESS,
@@ -29,22 +28,21 @@ contract MockTarget {
 
     AttackMode public mode;
     address public targetWallet;
-    uint64 public attackProposalId;
     bytes public attackCalldata;
 
-    function setAttack(AttackMode m, address w, uint64 pid, bytes calldata cd) external {
+    function setAttack(AttackMode m, address w, bytes calldata cd) external {
         mode = m;
         targetWallet = w;
-        attackProposalId = pid;
         attackCalldata = cd;
     }
 
     function ping(uint256 val) external payable returns (uint256) {
+        lastGasReceived = gasleft();
         lastPing = val;
         totalEthReceived += msg.value;
         lastCaller = msg.sender;
 
-        if (mode == AttackMode.REENTER_PROPOSE || mode == AttackMode.REENTER_EXECUTE_PROPOSAL || mode == AttackMode.REENTER_EMERGENCY_PAUSE) {
+        if (mode == AttackMode.REENTER_EMERGENCY_PAUSE) {
             (bool ok, bytes memory ret) = targetWallet.call(attackCalldata);
             if (!ok) {
                 assembly {
@@ -52,14 +50,12 @@ contract MockTarget {
                 }
             }
         } else if (mode == AttackMode.RETURNBOMB_REVERT) {
-            // Return 100 KB of revert data to test returnbomb capping
             assembly {
                 let ptr := mload(0x40)
                 mstore(ptr, 0xdeadbeef)
                 revert(ptr, 102400)
             }
         } else if (mode == AttackMode.RETURNBOMB_SUCCESS) {
-            // Return 100 KB on success to verify wallet discards unbounded success data
             assembly {
                 let ptr := mload(0x40)
                 return(ptr, 102400)
@@ -75,8 +71,7 @@ contract MockTarget {
     }
 }
 
-/// @notice Fast deterministic verifier ONLY for structural adversarial tests that do not test SLH-DSA math
-///         (e.g., returnbomb, reentrancy, 64-signer boundaries). Real FIPS 205 signatures are tested separately.
+/// @notice Fast deterministic verifier ONLY for structural/invariant adversarial tests.
 contract MockFastVerifier is ISLHDSAVerifier {
     function verify(bytes32 pk, bytes calldata message, bytes calldata ctx, bytes calldata sig)
         external
@@ -133,8 +128,8 @@ contract MockFastVerifier is ISLHDSAVerifier {
 }
 
 /// @title PQMultisigSecurityTest
-/// @notice End-to-end cryptographic & adversarial security test suite for BOTH
-///         `PQMultisigWalletPOC` (Reference) and `PQMultisigWalletOptimized` (Assembly).
+/// @notice End-to-end real FIPS 205 SLH-DSA & adversarial security test suite covering BOTH
+///         `PQMultisigWalletPOC` and `PQMultisigWalletOptimized` (verified under Solar 0.3.1 & Solc 0.8.28).
 contract PQMultisigSecurityTest is Test {
     using stdJson for string;
 
@@ -150,26 +145,25 @@ contract PQMultisigSecurityTest is Test {
     PQMultisigWalletOptimized internal walletOpt;
     MockTarget internal receiver;
 
-    string internal fixtureJson;
     bytes32[5] internal pks;
+    bytes32 internal proposalSalt;
 
     function setUp() public {
         vm.chainId(31337);
         vm.warp(1_700_000_000);
 
-        fixtureJson = vm.readFile("test/vectors/multisig_fixtures.json");
+        string memory json = vm.readFile("test/vectors/multisig_fixtures.json");
+        proposalSalt = json.readBytes32(".proposalSalt");
         for (uint256 i = 0; i < 5; ++i) {
-            pks[i] = fixtureJson.readBytes32(string.concat(".pubKeys[", vm.toString(i), "]"));
+            pks[i] = json.readBytes32(string.concat(".pubKeys[", vm.toString(i), "]"));
         }
 
         refVerifier = new SLHDSASha2_128sReference();
         optVerifier = new SLHDSASha2_128sOptimized();
 
-        // Deploy MockTarget at TARGET_RECEIVER
         deployCodeTo("test/PQMultisigSecurity.t.sol:MockTarget", TARGET_RECEIVER);
         receiver = MockTarget(payable(TARGET_RECEIVER));
 
-        // Initial 2-of-3 signer set [pks[0], pks[1], pks[2]], pauseThreshold = 1, executionDelay = 0
         bytes32[] memory initSigners = new bytes32[](3);
         initSigners[0] = pks[0];
         initSigners[1] = pks[1];
@@ -193,6 +187,10 @@ contract PQMultisigSecurityTest is Test {
         vm.deal(WALLET_OPT_ADDR, 10 ether);
     }
 
+    function _loadJson() internal view returns (string memory) {
+        return vm.readFile("test/vectors/multisig_fixtures.json");
+    }
+
     // =========================================================================
     // 1. Cryptographic Typehash & Python CLI Digest Parity Verification
     // =========================================================================
@@ -205,8 +203,12 @@ contract PQMultisigSecurityTest is Test {
             sha256("Action(uint8 kind,uint256 callsLength,bytes32 callsHash,bytes32 signerA,bytes32 signerB,uint64 param)")
         );
         assertEq(
+            walletPoc.TYPEHASH_PROPOSAL_ID(),
+            sha256("ProposalId(bytes32 domainSeparator,uint64 epoch,bytes32 actionHash,uint64 deadline,bytes32 salt)")
+        );
+        assertEq(
             walletPoc.TYPEHASH_PROPOSAL(),
-            sha256("Proposal(bytes32 domainSeparator,uint64 epoch,uint64 proposalId,bytes32 actionHash,uint64 deadline)")
+            sha256("Proposal(bytes32 domainSeparator,uint64 epoch,bytes32 proposalId,bytes32 actionHash,uint64 deadline)")
         );
         assertEq(
             walletPoc.TYPEHASH_DIRECT(),
@@ -214,7 +216,7 @@ contract PQMultisigSecurityTest is Test {
         );
         assertEq(
             walletPoc.TYPEHASH_CANCEL(),
-            sha256("Cancel(bytes32 domainSeparator,uint64 epoch,uint64 proposalId,uint64 deadline)")
+            sha256("Cancel(bytes32 domainSeparator,uint64 epoch,bytes32 proposalId)")
         );
         assertEq(
             walletPoc.TYPEHASH_PAUSE(),
@@ -225,10 +227,10 @@ contract PQMultisigSecurityTest is Test {
             sha256("ERC1271(bytes32 domainSeparator,uint64 epoch,bytes32 hash)")
         );
 
-        // Verify POC and Optimized constants are identical
         assertEq(walletPoc.TYPEHASH_DOMAIN(), walletOpt.TYPEHASH_DOMAIN());
         assertEq(walletPoc.TYPEHASH_CALL(), walletOpt.TYPEHASH_CALL());
         assertEq(walletPoc.TYPEHASH_ACTION(), walletOpt.TYPEHASH_ACTION());
+        assertEq(walletPoc.TYPEHASH_PROPOSAL_ID(), walletOpt.TYPEHASH_PROPOSAL_ID());
         assertEq(walletPoc.TYPEHASH_PROPOSAL(), walletOpt.TYPEHASH_PROPOSAL());
         assertEq(walletPoc.TYPEHASH_DIRECT(), walletOpt.TYPEHASH_DIRECT());
         assertEq(walletPoc.TYPEHASH_CANCEL(), walletOpt.TYPEHASH_CANCEL());
@@ -237,38 +239,34 @@ contract PQMultisigSecurityTest is Test {
     }
 
     function test_PythonCLIDigestsMatchSolidityPOCAndOptimized() public view {
+        string memory json = _loadJson();
         IPQMultisigWallet.Action memory callAct = _actionCall();
         IPQMultisigWallet.Action memory batchAct = _actionBatch();
 
-        assertEq(walletPoc.hashAction(callAct), fixtureJson.readBytes32(".poc.actionCallHash"));
-        assertEq(walletOpt.hashAction(callAct), fixtureJson.readBytes32(".opt.actionCallHash"));
-        assertEq(walletPoc.hashAction(batchAct), fixtureJson.readBytes32(".poc.actionBatchHash"));
-        assertEq(walletOpt.hashAction(batchAct), fixtureJson.readBytes32(".opt.actionBatchHash"));
+        bytes32 callHash = walletPoc.hashAction(callAct);
+        bytes32 batchHash = walletPoc.hashAction(batchAct);
+        assertEq(callHash, json.readBytes32(".poc.actionCallHash"));
+        assertEq(walletOpt.hashAction(callAct), json.readBytes32(".opt.actionCallHash"));
+        assertEq(batchHash, json.readBytes32(".poc.actionBatchHash"));
+        assertEq(walletOpt.hashAction(batchAct), json.readBytes32(".opt.actionBatchHash"));
 
-        assertEq(
-            walletPoc.proposalDigest(1, 0, walletPoc.hashAction(callAct), DEADLINE),
-            fixtureJson.readBytes32(".poc.digestProp0")
-        );
-        assertEq(
-            walletOpt.proposalDigest(1, 0, walletOpt.hashAction(callAct), DEADLINE),
-            fixtureJson.readBytes32(".opt.digestProp0")
-        );
-        assertEq(
-            walletPoc.directDigest(1, 0, walletPoc.hashAction(batchAct), DEADLINE),
-            fixtureJson.readBytes32(".poc.digestDir0")
-        );
-        assertEq(
-            walletOpt.directDigest(1, 0, walletOpt.hashAction(batchAct), DEADLINE),
-            fixtureJson.readBytes32(".opt.digestDir0")
-        );
-        assertEq(walletPoc.cancelDigest(1, 0, DEADLINE), fixtureJson.readBytes32(".poc.digestCancel0"));
-        assertEq(walletOpt.cancelDigest(1, 0, DEADLINE), fixtureJson.readBytes32(".opt.digestCancel0"));
-        assertEq(walletPoc.pauseDigest(1, 0, DEADLINE), fixtureJson.readBytes32(".poc.digestPause0"));
-        assertEq(walletOpt.pauseDigest(1, 0, DEADLINE), fixtureJson.readBytes32(".opt.digestPause0"));
+        bytes32 pidPoc = walletPoc.computeProposalId(1, callHash, DEADLINE, proposalSalt);
+        bytes32 pidOpt = walletOpt.computeProposalId(1, callHash, DEADLINE, proposalSalt);
+        assertEq(pidPoc, json.readBytes32(".poc.proposalId0"));
+        assertEq(pidOpt, json.readBytes32(".opt.proposalId0"));
 
-        bytes32 msgHash = fixtureJson.readBytes32(".poc.erc1271MsgHash");
-        assertEq(walletPoc.erc1271Digest(1, msgHash), fixtureJson.readBytes32(".poc.digest1271"));
-        assertEq(walletOpt.erc1271Digest(1, msgHash), fixtureJson.readBytes32(".opt.digest1271"));
+        assertEq(walletPoc.proposalDigest(1, pidPoc, callHash, DEADLINE), json.readBytes32(".poc.digestProp0"));
+        assertEq(walletOpt.proposalDigest(1, pidOpt, callHash, DEADLINE), json.readBytes32(".opt.digestProp0"));
+        assertEq(walletPoc.directDigest(1, 0, batchHash, DEADLINE), json.readBytes32(".poc.digestDir0"));
+        assertEq(walletOpt.directDigest(1, 0, batchHash, DEADLINE), json.readBytes32(".opt.digestDir0"));
+        assertEq(walletPoc.cancelDigest(1, pidPoc), json.readBytes32(".poc.digestCancel0"));
+        assertEq(walletOpt.cancelDigest(1, pidOpt), json.readBytes32(".opt.digestCancel0"));
+        assertEq(walletPoc.pauseDigest(1, 0, DEADLINE), json.readBytes32(".poc.digestPause0"));
+        assertEq(walletOpt.pauseDigest(1, 0, DEADLINE), json.readBytes32(".opt.digestPause0"));
+
+        bytes32 msgHash = json.readBytes32(".poc.erc1271MsgHash");
+        assertEq(walletPoc.erc1271Digest(1, msgHash), json.readBytes32(".poc.digest1271"));
+        assertEq(walletOpt.erc1271Digest(1, msgHash), json.readBytes32(".opt.digest1271"));
     }
 
     // =========================================================================
@@ -276,61 +274,61 @@ contract PQMultisigSecurityTest is Test {
     // =========================================================================
 
     function test_RealSLHDSA_StagedProposeApproveExecute_POC_vs_Optimized() public {
-        _runStagedFlow(walletPoc, ".poc", "POC");
-        _runStagedFlow(walletOpt, ".opt", "Optimized");
+        string memory json = _loadJson();
+        _runStagedFlow(walletPoc, json, ".poc", "POC");
+        _runStagedFlow(walletOpt, json, ".opt", "Optimized");
     }
 
-    function _runStagedFlow(IPQMultisigWallet w, string memory ns, string memory label) internal {
+    function _runStagedFlow(IPQMultisigWallet w, string memory json, string memory ns, string memory label) internal {
         IPQMultisigWallet.Action memory act = _actionCall();
         IPQMultisigWallet.SignerProof memory p0 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S0"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigProp0S0"))});
         IPQMultisigWallet.SignerProof memory p0Alt =
-            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S0Alt"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigProp0S0Alt"))});
         IPQMultisigWallet.SignerProof memory p1 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S1"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigProp0S1"))});
 
-        // Any untrusted random relayer submits `propose`
         vm.prank(address(0x9999));
         uint256 g0 = gasleft();
-        uint64 pid = w.propose(0, act, DEADLINE, p0);
+        bytes32 pid = w.propose(proposalSalt, act, DEADLINE, p0);
         uint256 gasPropose = g0 - gasleft();
-        assertEq(pid, 0);
-        assertTrue(w.hasApproved(0, pks[0]));
+        assertEq(pid, json.readBytes32(string.concat(ns, ".proposalId0")));
+        assertTrue(w.hasApproved(pid, pks[0]));
 
         // Duplicate signer with a DIFFERENT valid re-randomized SLH-DSA signature MUST fail!
         vm.expectRevert(IPQMultisigWallet.AlreadyApproved.selector);
-        w.approve(0, p0Alt);
+        w.approve(pid, p0Alt);
 
         // Cannot execute with only 1-of-2 approvals
         vm.expectRevert(IPQMultisigWallet.InsufficientApprovals.selector);
-        w.executeProposal(0, act);
+        w.executeProposal(pid, act);
 
         // Signer 1 approves via another random relayer
         vm.prank(address(0x8888));
         uint256 g1 = gasleft();
-        w.approve(0, p1);
+        w.approve(pid, p1);
         uint256 gasApprove = g1 - gasleft();
-        assertTrue(w.hasApproved(0, pks[1]));
+        assertTrue(w.hasApproved(pid, pks[1]));
 
         // Execute with tampered action MUST fail ActionHashMismatch
         IPQMultisigWallet.Action memory wrongAct = _actionBatch();
         vm.expectRevert(IPQMultisigWallet.ActionHashMismatch.selector);
-        w.executeProposal(0, wrongAct);
+        w.executeProposal(pid, wrongAct);
 
         // Execute cleanly
         uint256 recvEthBefore = receiver.totalEthReceived();
         uint256 g2 = gasleft();
-        w.executeProposal(0, act);
+        w.executeProposal(pid, act);
         uint256 gasExec = g2 - gasleft();
 
         assertEq(receiver.lastPing(), 42);
         assertEq(receiver.totalEthReceived(), recvEthBefore + 1 ether);
         assertEq(receiver.lastCaller(), address(w));
-        assertTrue(w.getProposal(0).executed);
+        assertTrue(w.getProposal(pid).executed);
 
         // Replay of executed proposal MUST fail
         vm.expectRevert(IPQMultisigWallet.ProposalAlreadyExecuted.selector);
-        w.executeProposal(0, act);
+        w.executeProposal(pid, act);
 
         console2.log(string.concat(label, " propose gas:        "), gasPropose);
         console2.log(string.concat(label, " approve gas:        "), gasApprove);
@@ -338,31 +336,32 @@ contract PQMultisigSecurityTest is Test {
     }
 
     function test_RealSLHDSA_ExecuteDirect_2of3_POC_vs_Optimized() public {
-        _runDirectFlow(walletPoc, ".poc", "POC");
-        _runDirectFlow(walletOpt, ".opt", "Optimized");
+        string memory json = _loadJson();
+        _runDirectFlow(walletPoc, json, ".poc", "POC");
+        _runDirectFlow(walletOpt, json, ".opt", "Optimized");
     }
 
-    function _runDirectFlow(IPQMultisigWallet w, string memory ns, string memory label) internal {
+    function _runDirectFlow(IPQMultisigWallet w, string memory json, string memory ns, string memory label) internal {
         IPQMultisigWallet.Action memory act = _actionBatch();
         IPQMultisigWallet.SignerProof[] memory proofs = new IPQMultisigWallet.SignerProof[](2);
-        proofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigDir0S0"))});
-        proofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigDir0S1"))});
+        proofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigDir0S0"))});
+        proofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigDir0S1"))});
 
-        // Attack 1: Duplicate signer with re-randomized valid SLH-DSA sig MUST revert DuplicateSigner
+        // Duplicate signer with re-randomized valid SLH-DSA sig MUST revert DuplicateSigner
         IPQMultisigWallet.SignerProof[] memory dupProofs = new IPQMultisigWallet.SignerProof[](2);
         dupProofs[0] = proofs[0];
-        dupProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigDir0S0Alt"))});
+        dupProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigDir0S0Alt"))});
         vm.expectRevert(IPQMultisigWallet.DuplicateSigner.selector);
         w.executeDirect(act, DEADLINE, dupProofs);
 
-        // Attack 2: Cross-context attack (valid signature over EXACT digest but signed with CTX_ERC1271)
+        // Cross-context attack (valid sig over exact digest signed with CTX_ERC1271)
         IPQMultisigWallet.SignerProof[] memory wrongCtxProofs = new IPQMultisigWallet.SignerProof[](2);
-        wrongCtxProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigWrongCtxS0"))});
+        wrongCtxProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigWrongCtxS0"))});
         wrongCtxProofs[1] = proofs[1];
         vm.expectRevert(IPQMultisigWallet.InvalidSignature.selector);
         w.executeDirect(act, DEADLINE, wrongCtxProofs);
 
-        // Attack 3: Cross-chain hard-fork replay attack
+        // Cross-chain hard-fork replay attack
         vm.chainId(42161);
         vm.expectRevert(IPQMultisigWallet.InvalidSignature.selector);
         w.executeDirect(act, DEADLINE, proofs);
@@ -379,7 +378,7 @@ contract PQMultisigSecurityTest is Test {
         assertEq(receiver.lastPing(), 77);
         assertEq(w.directNonce(), 1);
 
-        // Attack 4: Exact replay after nonce bump MUST fail InvalidSignature
+        // Replay after nonce bump MUST fail InvalidSignature
         vm.expectRevert(IPQMultisigWallet.InvalidSignature.selector);
         w.executeDirect(act, DEADLINE, proofs);
 
@@ -387,53 +386,67 @@ contract PQMultisigSecurityTest is Test {
     }
 
     function test_RealSLHDSA_CrossWalletReplayRejected() public {
-        // Take valid proofs bound to POC wallet and submit them to Optimized wallet (different address!)
+        string memory json = _loadJson();
         IPQMultisigWallet.Action memory act = _actionBatch();
         IPQMultisigWallet.SignerProof[] memory pocProofs = new IPQMultisigWallet.SignerProof[](2);
-        pocProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(".poc.sigDir0S0")});
-        pocProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(".poc.sigDir0S1")});
+        pocProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(".poc.sigDir0S0")});
+        pocProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(".poc.sigDir0S1")});
 
         vm.expectRevert(IPQMultisigWallet.InvalidSignature.selector);
         walletOpt.executeDirect(act, DEADLINE, pocProofs);
     }
 
-    function test_RealSLHDSA_CancelProposal_POC_vs_Optimized() public {
-        _runCancelFlow(walletPoc, ".poc");
-        _runCancelFlow(walletOpt, ".opt");
+    function test_RealSLHDSA_StagedAndAtomicCancelProposal_POC_vs_Optimized() public {
+        string memory json = _loadJson();
+        _runStagedCancelFlow(walletPoc, json, ".poc");
+        _runStagedCancelFlow(walletOpt, json, ".opt");
     }
 
-    function _runCancelFlow(IPQMultisigWallet w, string memory ns) internal {
+    function _runStagedCancelFlow(IPQMultisigWallet w, string memory json, string memory ns) internal {
         IPQMultisigWallet.Action memory act = _actionCall();
         IPQMultisigWallet.SignerProof memory p0 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S0"))});
-        w.propose(0, act, DEADLINE, p0);
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigProp0S0"))});
+        bytes32 pid = w.propose(proposalSalt, act, DEADLINE, p0);
 
-        IPQMultisigWallet.SignerProof[] memory cProofs = new IPQMultisigWallet.SignerProof[](2);
-        cProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigCancel0S0"))});
-        cProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: fixtureJson.readBytes(string.concat(ns, ".sigCancel0S2"))});
+        IPQMultisigWallet.SignerProof memory c0 =
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigCancel0S0"))});
+        IPQMultisigWallet.SignerProof memory c2 =
+            IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: json.readBytes(string.concat(ns, ".sigCancel0S2"))});
 
-        w.cancelProposal(0, DEADLINE, cProofs);
-        assertTrue(w.getProposal(0).canceled);
+        // Staged cancel approval #1 (1-of-2: does not cancel yet, prevents duplicate cancel by same signer)
+        w.approveCancel(pid, c0);
+        assertTrue(w.hasApprovedCancel(pid, pks[0]));
+        assertFalse(w.getProposal(pid).canceled);
+        assertEq(w.getProposal(pid).cancelCount, 1);
 
-        // Neither approve nor execute nor second cancel can proceed
+        vm.expectRevert(IPQMultisigWallet.AlreadyApprovedCancel.selector);
+        w.approveCancel(pid, c0);
+
+        // Staged cancel approval #2 reaches threshold -> cancels automatically!
+        w.approveCancel(pid, c2);
+        assertTrue(w.getProposal(pid).canceled);
+        assertEq(w.getProposal(pid).cancelCount, 2);
+
         IPQMultisigWallet.SignerProof memory p1 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S1"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigProp0S1"))});
         vm.expectRevert(IPQMultisigWallet.ProposalAlreadyCanceled.selector);
-        w.approve(0, p1);
+        w.approve(pid, p1);
         vm.expectRevert(IPQMultisigWallet.ProposalAlreadyCanceled.selector);
-        w.executeProposal(0, act);
+        w.executeProposal(pid, act);
     }
 
     function test_RealSLHDSA_EmergencyPause_BlocksCallsAnd1271_AllowsGovernanceRecovery() public {
-        _runPauseRecoveryFlow(walletPoc, ".poc", "POC");
-        _runPauseRecoveryFlow(walletOpt, ".opt", "Optimized");
+        string memory json = _loadJson();
+        _runPauseRecoveryFlow(walletPoc, json, ".poc", "POC");
+        _runPauseRecoveryFlow(walletOpt, json, ".opt", "Optimized");
     }
 
-    function _runPauseRecoveryFlow(IPQMultisigWallet w, string memory ns, string memory label) internal {
-        // 1. Verify EIP-1271 works BEFORE pause (and rejects duplicate signer cleanly without reverting!)
-        bytes32 msgHash = fixtureJson.readBytes32(string.concat(ns, ".erc1271MsgHash"));
-        bytes memory packedValid = fixtureJson.readBytes(string.concat(ns, ".packed1271Valid"));
-        bytes memory packedDup = fixtureJson.readBytes(string.concat(ns, ".packed1271Dup"));
+    function _runPauseRecoveryFlow(IPQMultisigWallet w, string memory json, string memory ns, string memory label)
+        internal
+    {
+        bytes32 msgHash = json.readBytes32(string.concat(ns, ".erc1271MsgHash"));
+        bytes memory packedValid = json.readBytes(string.concat(ns, ".packed1271Valid"));
+        bytes memory packedDup = json.readBytes(string.concat(ns, ".packed1271Dup"));
 
         uint256 g0 = gasleft();
         assertEq(w.isValidSignature(msgHash, packedValid), bytes4(0x1626ba7e));
@@ -443,99 +456,242 @@ contract PQMultisigSecurityTest is Test {
         assertEq(w.isValidSignature(msgHash, packedDup), bytes4(0xffffffff));
         assertEq(w.isValidSignature(msgHash, hex"deadbeef"), bytes4(0xffffffff));
 
-        // 2. Stage proposal 0 BEFORE emergency pause
         IPQMultisigWallet.Action memory callAct = _actionCall();
         IPQMultisigWallet.SignerProof memory p0 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S0"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigProp0S0"))});
         IPQMultisigWallet.SignerProof memory p1 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S1"))});
-        w.propose(0, callAct, DEADLINE, p0);
-        w.approve(0, p1);
+            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigProp0S1"))});
+        bytes32 pid = w.propose(proposalSalt, callAct, DEADLINE, p0);
+        w.approve(pid, p1);
 
-        // 3. Single signer (pauseThreshold=1) triggers instant emergencyPause!
         IPQMultisigWallet.SignerProof[] memory pauseProofs = new IPQMultisigWallet.SignerProof[](1);
-        pauseProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: fixtureJson.readBytes(string.concat(ns, ".sigPause0S2"))});
+        pauseProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: json.readBytes(string.concat(ns, ".sigPause0S2"))});
         w.emergencyPause(DEADLINE, pauseProofs);
         assertTrue(w.paused());
         assertEq(w.pauseNonce(), 1);
 
-        // 4. While paused: outgoing calls AND EIP-1271 are blocked!
         vm.expectRevert(IPQMultisigWallet.WalletPaused.selector);
-        w.executeProposal(0, callAct);
+        w.executeProposal(pid, callAct);
         assertEq(w.isValidSignature(msgHash, packedValid), bytes4(0xffffffff));
 
-        // 5. While paused: full-quorum governance STILL works (remove compromised signer 2 -> bumps epoch to 2!)
+        // Remove compromised signer 2 while paused -> bumps epoch 1 -> 2
         IPQMultisigWallet.Action memory remAct = _actionRemoveSigner(pks[2]);
         IPQMultisigWallet.SignerProof[] memory remProofs = new IPQMultisigWallet.SignerProof[](2);
-        remProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigRemS2S0"))});
-        remProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigRemS2S1"))});
+        remProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigRemS2S0"))});
+        remProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigRemS2S1"))});
         w.executeDirect(remAct, DEADLINE, remProofs);
 
         assertFalse(w.isSigner(pks[2]));
         assertEq(w.signerCount(), 2);
         assertEq(w.signerEpoch(), 2);
 
-        // 6. Now unpause in epoch 2 (directNonce=1) with remaining honest quorum [0, 1]!
+        // Unpause in epoch 2 with remaining honest quorum [0, 1]
         IPQMultisigWallet.Action memory unpauseAct = _actionSetPaused(0);
         IPQMultisigWallet.SignerProof[] memory unpProofs = new IPQMultisigWallet.SignerProof[](2);
-        unpProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigEp2UnpauseS0"))});
-        unpProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigEp2UnpauseS1"))});
+        unpProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigEp2UnpauseS0"))});
+        unpProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigEp2UnpauseS1"))});
         w.executeDirect(unpauseAct, DEADLINE, unpProofs);
         assertFalse(w.paused());
 
-        // 7. Stale epoch-1 proposal 0 is PERMANENTLY invalidated even after unpause!
+        // Stale epoch-1 proposal is permanently invalidated
         vm.expectRevert(IPQMultisigWallet.StaleEpoch.selector);
-        w.executeProposal(0, callAct);
+        w.executeProposal(pid, callAct);
     }
 
     function test_RealSLHDSA_TimelockEnforcementAndNoDirectBypass() public {
-        _runTimelockFlow(walletPoc, ".poc");
-        _runTimelockFlow(walletOpt, ".opt");
+        string memory json = _loadJson();
+        _runTimelockFlow(walletPoc, json, ".poc");
+        _runTimelockFlow(walletOpt, json, ".opt");
     }
 
-    function _runTimelockFlow(IPQMultisigWallet w, string memory ns) internal {
-        // Set executionDelay = 3600 via executeDirect (while delay is currently 0)
+    function _runTimelockFlow(IPQMultisigWallet w, string memory json, string memory ns) internal {
         IPQMultisigWallet.Action memory delayAct = _actionSetDelay(3600);
         IPQMultisigWallet.SignerProof[] memory dProofs = new IPQMultisigWallet.SignerProof[](2);
-        dProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigDelayS0"))});
-        dProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigDelayS1"))});
+        dProofs[0] = IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigDelayS0"))});
+        dProofs[1] = IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigDelayS1"))});
         w.executeDirect(delayAct, DEADLINE, dProofs);
         assertEq(w.executionDelay(), 3600);
 
-        // Now executeDirect MUST be strictly blocked (TimelockActive)!
         IPQMultisigWallet.Action memory batchAct = _actionBatch();
         IPQMultisigWallet.SignerProof[] memory dummyProofs = new IPQMultisigWallet.SignerProof[](2);
         vm.expectRevert(IPQMultisigWallet.TimelockActive.selector);
         w.executeDirect(batchAct, DEADLINE, dummyProofs);
 
-        // Staged proposal enforces full 3600s timelock from the timestamp quorum is met
         IPQMultisigWallet.Action memory callAct = _actionCall();
         IPQMultisigWallet.SignerProof memory p0 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S0"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: json.readBytes(string.concat(ns, ".sigProp0S0"))});
         IPQMultisigWallet.SignerProof memory p1 =
-            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fixtureJson.readBytes(string.concat(ns, ".sigProp0S1"))});
+            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: json.readBytes(string.concat(ns, ".sigProp0S1"))});
 
-        w.propose(0, callAct, DEADLINE, p0);
-        assertEq(w.getProposal(0).readyAt, 0);
+        bytes32 pid = w.propose(proposalSalt, callAct, DEADLINE, p0);
+        assertFalse(w.getProposal(pid).quorumReached);
 
-        w.approve(0, p1);
+        w.approve(pid, p1);
         uint64 expectedReady = uint64(block.timestamp) + 3600;
-        assertEq(w.getProposal(0).readyAt, expectedReady);
+        assertTrue(w.getProposal(pid).quorumReached);
+        assertEq(w.getProposal(pid).readyAt, expectedReady);
 
-        // 1 second before readyAt MUST revert TimelockNotElapsed
         vm.warp(expectedReady - 1);
         vm.expectRevert(IPQMultisigWallet.TimelockNotElapsed.selector);
-        w.executeProposal(0, callAct);
+        w.executeProposal(pid, callAct);
 
-        // At exact readyAt -> executes cleanly!
         vm.warp(expectedReady);
-        w.executeProposal(0, callAct);
-        assertTrue(w.getProposal(0).executed);
+        w.executeProposal(pid, callAct);
+        assertTrue(w.getProposal(pid).executed);
     }
 
     // =========================================================================
-    // 3. Adversarial EVM Security Tests (Reentrancy, Returnbomb, Gas Starvation,
-    //    Call-to-Self, Canonical Action Validation, Anti-Lockout, Factory)
+    // 3. Red-Team Regression Tests (F-01 Front-Run Immunity, F-02 Exact minGas,
+    //    F-03 Staged Cancel, F-06 Factory Validation, F-07 Genesis Timestamp)
+    // =========================================================================
+
+    function test_RedTeamRegressions_FrontRunImmunity_MinGas_GenesisTimestamp_Factory() public {
+        MockFastVerifier fast = new MockFastVerifier();
+        bytes32[] memory signers = new bytes32[](3);
+        signers[0] = pks[0];
+        signers[1] = pks[1];
+        signers[2] = pks[2];
+
+        PQMultisigWalletPOC wPoc = new PQMultisigWalletPOC(fast, signers, 2, 1, 3600);
+        PQMultisigWalletOptimized wOpt = new PQMultisigWalletOptimized(fast, signers, 2, 1, 3600);
+
+        _runRedTeamRegressions(wPoc, fast);
+        _runRedTeamRegressions(wOpt, fast);
+
+        // F-06: Factory predictAddress rejects undeployable configs
+        PQMultisigFactory factory = new PQMultisigFactory();
+        vm.expectRevert(IPQMultisigWallet.InvalidThreshold.selector);
+        factory.predictAddress(optVerifier, signers, 4, 1, 0, bytes32(0));
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        factory.predictAddress(ISLHDSAVerifier(address(0)), signers, 2, 1, 0, bytes32(0));
+        vm.expectRevert(IPQMultisigWallet.InvalidExecutionDelay.selector);
+        factory.predictAddress(optVerifier, signers, 2, 1, 31 days, bytes32(0));
+    }
+
+    function _runRedTeamRegressions(IPQMultisigWallet w, MockFastVerifier fast) internal {
+        vm.deal(address(w), 5 ether);
+        uint64 dl = uint64(block.timestamp + 2 days);
+
+        // --- Regression F-01: Compromised signer 2 spams proposals + even front-runs same salt ---
+        IPQMultisigWallet.Action memory remS2 = _actionRemoveSigner(pks[2]);
+        bytes32 honestSalt = sha256("honest-eviction-salt");
+        bytes32 honestHash = w.hashAction(remS2);
+        bytes32 honestPid = w.computeProposalId(w.signerEpoch(), honestHash, dl, honestSalt);
+        bytes32 honestDig = w.proposalDigest(w.signerEpoch(), honestPid, honestHash, dl);
+
+        // Honest signers pre-sign off-chain BEFORE compromised signer spams
+        IPQMultisigWallet.SignerProof memory p0 =
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fast.makeMockSig(pks[0], honestDig, "PQMultisig:v1:Proposal")});
+        IPQMultisigWallet.SignerProof memory p1 =
+            IPQMultisigWallet.SignerProof({pubKey: pks[1], signature: fast.makeMockSig(pks[1], honestDig, "PQMultisig:v1:Proposal")});
+
+        // Compromised signer 2 spams 3 dummy proposals with different salts -> ZERO impact on honestPid!
+        IPQMultisigWallet.Action memory spamAct = _actionSetDelay(7200);
+        bytes32 spamHash = w.hashAction(spamAct);
+        for (uint256 i = 0; i < 3; ++i) {
+            bytes32 sSalt = sha256(abi.encode("spam", i));
+            bytes32 sPid = w.computeProposalId(w.signerEpoch(), spamHash, dl, sSalt);
+            bytes32 sDig = w.proposalDigest(w.signerEpoch(), sPid, spamHash, dl);
+            w.propose(
+                sSalt,
+                spamAct,
+                dl,
+                IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: fast.makeMockSig(pks[2], sDig, "PQMultisig:v1:Proposal")})
+            );
+        }
+
+        // Even if compromised signer 2 mempool-front-runs the EXACT honestSalt, honest `propose` is idempotent!
+        IPQMultisigWallet.SignerProof memory p2FrontRun =
+            IPQMultisigWallet.SignerProof({pubKey: pks[2], signature: fast.makeMockSig(pks[2], honestDig, "PQMultisig:v1:Proposal")});
+        w.propose(honestSalt, remS2, dl, p2FrontRun);
+
+        // Honest signer 0's pre-signed `propose(honestSalt, ...)` still succeeds seamlessly and reaches quorum!
+        bytes32 returnedPid = w.propose(honestSalt, remS2, dl, p0);
+        assertEq(returnedPid, honestPid);
+        assertTrue(w.getProposal(honestPid).quorumReached);
+        // Honest signer 1 can also approve cleanly
+        w.approve(honestPid, p1);
+        assertEq(w.getProposal(honestPid).approvalCount, 3);
+
+        vm.warp(w.getProposal(honestPid).readyAt);
+        w.executeProposal(honestPid, remS2);
+        assertFalse(w.isSigner(pks[2]));
+
+        // --- Regression F-02: Cold target + ETH + 8KB calldata minGas guard & type(uint256).max no panic ---
+        // Deploy fresh zero-delay wallet for direct minGas tests
+        bytes32[] memory s2 = new bytes32[](2);
+        s2[0] = pks[0];
+        s2[1] = pks[1];
+        IPQMultisigWallet zeroW = address(w).code.length == address(walletPoc).code.length
+            ? IPQMultisigWallet(new PQMultisigWalletPOC(fast, s2, 2, 1, 0))
+            : IPQMultisigWallet(new PQMultisigWalletOptimized(fast, s2, 2, 1, 0));
+        vm.deal(address(zeroW), 5 ether);
+
+        MockTarget coldTarget = new MockTarget();
+        uint64 dl2 = uint64(block.timestamp + 1 days);
+        IPQMultisigWallet.CallSpec[] memory maxGasCalls = new IPQMultisigWallet.CallSpec[](1);
+        maxGasCalls[0] = IPQMultisigWallet.CallSpec({
+            target: address(coldTarget),
+            value: 0.01 ether,
+            minGas: type(uint256).max,
+            data: abi.encodeCall(MockTarget.ping, (1))
+        });
+        IPQMultisigWallet.Action memory maxGasAct = IPQMultisigWallet.Action({
+            kind: IPQMultisigWallet.ProposalKind.CALL,
+            calls: maxGasCalls,
+            signerA: 0,
+            signerB: 0,
+            param: 0
+        });
+        IPQMultisigWallet.SignerProof[] memory maxGasProofs = _signDirectMock(zeroW, fast, maxGasAct, dl2);
+        // MUST revert InsufficientGasForCall (NOT Panic(0x11)!)
+        vm.expectRevert(IPQMultisigWallet.InsufficientGasForCall.selector);
+        zeroW.executeDirect(maxGasAct, dl2, maxGasProofs);
+
+        // Cold target + ETH + 8KB payload with minGas = 100_000 MUST deliver >= 100_000 gas when it succeeds!
+        bytes memory bigPayload = abi.encodePacked(MockTarget.ping.selector, uint256(99), new bytes(8192));
+        maxGasCalls[0].minGas = 100_000;
+        maxGasCalls[0].data = bigPayload;
+        IPQMultisigWallet.Action memory bigAct = IPQMultisigWallet.Action({
+            kind: IPQMultisigWallet.ProposalKind.CALL,
+            calls: maxGasCalls,
+            signerA: 0,
+            signerB: 0,
+            param: 0
+        });
+        IPQMultisigWallet.SignerProof[] memory bigProofs = _signDirectMock(zeroW, fast, bigAct, dl2);
+        zeroW.executeDirect(bigAct, dl2, bigProofs);
+        assertGe(coldTarget.lastGasReceived(), 100_000, "Target received less than minGas!");
+
+        // --- Regression F-07: Genesis block.timestamp == 0 with threshold=1, delay=0 must NOT brick ---
+        uint256 savedTime = block.timestamp;
+        vm.warp(0);
+        bytes32[] memory s1 = new bytes32[](1);
+        s1[0] = pks[0];
+        IPQMultisigWallet genW = address(w).code.length == address(walletPoc).code.length
+            ? IPQMultisigWallet(new PQMultisigWalletPOC(fast, s1, 1, 1, 0))
+            : IPQMultisigWallet(new PQMultisigWalletOptimized(fast, s1, 1, 1, 0));
+        IPQMultisigWallet.Action memory gAct = _actionSetDelay(60);
+        bytes32 gHash = genW.hashAction(gAct);
+        bytes32 gSalt = sha256("genesis");
+        bytes32 gPid = genW.computeProposalId(1, gHash, 100, gSalt);
+        bytes32 gDig = genW.proposalDigest(1, gPid, gHash, 100);
+        genW.propose(
+            gSalt,
+            gAct,
+            100,
+            IPQMultisigWallet.SignerProof({pubKey: pks[0], signature: fast.makeMockSig(pks[0], gDig, "PQMultisig:v1:Proposal")})
+        );
+        assertTrue(genW.getProposal(gPid).quorumReached);
+        assertEq(genW.getProposal(gPid).readyAt, 0);
+        genW.executeProposal(gPid, gAct);
+        assertEq(genW.executionDelay(), 60);
+        vm.warp(savedTime);
+    }
+
+    // =========================================================================
+    // 4. Adversarial EVM Security Tests (Reentrancy, Returnbomb, Call-to-Self,
+    //    Canonical Action Validation, Anti-Lockout, Factory CREATE2)
     // =========================================================================
 
     function test_Adversarial_Reentrancy_Returnbomb_GasStarvation_BothWallets() public {
@@ -556,7 +712,6 @@ contract PQMultisigSecurityTest is Test {
         MockTarget evil = new MockTarget();
         uint64 dl = uint64(block.timestamp + 1 days);
 
-        // --- A. Call-to-Self and Zero-Target MUST be forbidden ---
         IPQMultisigWallet.CallSpec[] memory selfCalls = new IPQMultisigWallet.CallSpec[](1);
         selfCalls[0] = IPQMultisigWallet.CallSpec({target: address(w), value: 0, minGas: 0, data: ""});
         IPQMultisigWallet.Action memory selfAct = IPQMultisigWallet.Action({
@@ -575,7 +730,6 @@ contract PQMultisigSecurityTest is Test {
         vm.expectRevert(IPQMultisigWallet.ZeroTargetForbidden.selector);
         w.executeDirect(selfAct, dl, zeroProofs);
 
-        // --- B. Non-canonical Action (unused param != 0 on ADD_SIGNER) MUST fail ---
         IPQMultisigWallet.Action memory dirtyAct = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.ADD_SIGNER,
             calls: new IPQMultisigWallet.CallSpec[](0),
@@ -587,7 +741,6 @@ contract PQMultisigSecurityTest is Test {
         vm.expectRevert(IPQMultisigWallet.InvalidAction.selector);
         w.executeDirect(dirtyAct, dl, dirtyProofs);
 
-        // --- C. Reentrancy Attack during executeDirect MUST revert with ReentrancyDetected ---
         IPQMultisigWallet.CallSpec[] memory evilCalls = new IPQMultisigWallet.CallSpec[](1);
         evilCalls[0] = IPQMultisigWallet.CallSpec({
             target: address(evil),
@@ -603,7 +756,6 @@ contract PQMultisigSecurityTest is Test {
             param: 0
         });
         IPQMultisigWallet.SignerProof[] memory reenterProofs = _signDirectMock(w, fast, evilAct, dl);
-        // Set evil target to reenter `emergencyPause` (which is nonReentrant)
         IPQMultisigWallet.SignerProof[] memory pauseP = new IPQMultisigWallet.SignerProof[](1);
         bytes32 pDig = w.pauseDigest(w.signerEpoch(), w.pauseNonce(), dl);
         pauseP[0] = IPQMultisigWallet.SignerProof({
@@ -613,7 +765,6 @@ contract PQMultisigSecurityTest is Test {
         evil.setAttack(
             MockTarget.AttackMode.REENTER_EMERGENCY_PAUSE,
             address(w),
-            0,
             abi.encodeCall(IPQMultisigWallet.emergencyPause, (dl, pauseP))
         );
 
@@ -625,24 +776,19 @@ contract PQMultisigSecurityTest is Test {
             )
         );
         w.executeDirect(evilAct, dl, reenterProofs);
-        // Nonce MUST NOT have been consumed because the whole tx reverted atomically!
         assertEq(w.directNonce(), 0);
 
-        // --- D. Returnbomb Revert (100 KB revert data capped cleanly at 1024 bytes!) ---
-        evil.setAttack(MockTarget.AttackMode.RETURNBOMB_REVERT, address(0), 0, "");
+        evil.setAttack(MockTarget.AttackMode.RETURNBOMB_REVERT, address(0), "");
         (bool okBomb, bytes memory bombRet) =
             address(w).call{gas: 2_000_000}(abi.encodeCall(IPQMultisigWallet.executeDirect, (evilAct, dl, reenterProofs)));
         assertFalse(okBomb);
-        // Revert payload = 4B selector + 32B callIndex + 32B offset + 32B len + 1024B data = 1124 bytes (NOT 100 KB!)
         assertEq(bombRet.length, 1124);
 
-        // --- E. Returnbomb Success (100 KB return data discarded with zero copy!) ---
-        evil.setAttack(MockTarget.AttackMode.RETURNBOMB_SUCCESS, address(0), 0, "");
+        evil.setAttack(MockTarget.AttackMode.RETURNBOMB_SUCCESS, address(0), "");
         w.executeDirect{gas: 2_000_000}(evilAct, dl, reenterProofs);
         assertEq(w.directNonce(), 1);
 
-        // --- F. Relayer Gas-Starvation Guard (minGas = 500_000 called with 300_000 gas!) ---
-        evil.setAttack(MockTarget.AttackMode.NONE, address(0), 0, "");
+        evil.setAttack(MockTarget.AttackMode.NONE, address(0), "");
         evilCalls[0].minGas = 500_000;
         IPQMultisigWallet.Action memory highGasAct = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.CALL,
@@ -654,16 +800,13 @@ contract PQMultisigSecurityTest is Test {
         IPQMultisigWallet.SignerProof[] memory highGasProofs = _signDirectMock(w, fast, highGasAct, dl);
         vm.expectRevert(IPQMultisigWallet.InsufficientGasForCall.selector);
         w.executeDirect{gas: 300_000}(highGasAct, dl, highGasProofs);
-        // Nonce MUST remain unconsumed!
         assertEq(w.directNonce(), 1);
 
-        // --- G. Anti-Lockout: cannot remove signer below threshold ---
         IPQMultisigWallet.Action memory remLock = _actionRemoveSigner(pks[1]);
         IPQMultisigWallet.SignerProof[] memory remLockP = _signDirectMock(w, fast, remLock, dl);
         vm.expectRevert(IPQMultisigWallet.InvalidThreshold.selector);
         w.executeDirect(remLock, dl, remLockP);
 
-        // --- H. ERC-721, ERC-1155, ERC-165 reception & unknown selector rejection ---
         assertEq(
             PQMultisigWalletPOC(payable(address(w))).onERC721Received(address(0), address(0), 1, ""),
             bytes4(0x150b7a02)

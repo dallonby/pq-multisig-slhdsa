@@ -2,7 +2,6 @@ name: Gitleaks Secret Scan
 
 on:
   push:
-    branches: ["main"]
   pull_request:
   workflow_dispatch:
 
@@ -11,16 +10,27 @@ permissions:
 
 jobs:
   gitleaks:
-    name: Scan repository for secrets
+    name: Scan repository & lock ACVP vector integrity
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        # actions/checkout v4 pinned to immutable commit SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify SHA-256 integrity of allowlisted NIST ACVP vectors
+        run: |
+          sha256sum -c - <<'EOF'
+          f4bf2c4db57239c1b31bf92ab67cc7d321d617a0dc57efa9e3764628c9143120  test/vectors/acvp/sha2_128s_keyGen.json
+          a4e5a795ba49d8daeb9a4f3c09b648588418b2abf4724df95ecf657f6fbabd27  test/vectors/acvp/sha2_128s_sigGen.json
+          e6470392e63a88bc354c95a2df9d9101233b891c88bf42eb6d9d15d5eb87cd9f  test/vectors/acvp/sha2_128s_sigVer.json
+          EOF
 
       - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        # gitleaks/gitleaks-action v2 pinned to immutable commit SHA
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_SUMMARY: true

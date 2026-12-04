@@ -9,7 +9,9 @@ import {ISLHDSAVerifier} from "../interfaces/ISLHDSAVerifier.sol";
 ///      against all 56 official NIST ACVP sigVer + sigGen vectors and differential fuzzing).
 ///
 ///      Low-level EVM optimizations:
-///      1. Fixed <1 KB static scratchpad memory (0x000..0x39f) with ZERO dynamic allocations.
+///      1. Fixed <1 KB static scratchpad memory (0x000..0x395) for `verifyDigest32` and core
+///         FORS/WOTS+/XMSS verification with ZERO dynamic allocations; `verify` and
+///         `verifyInternal` stage arbitrary-length `H_msg` preimages at `0x400+`.
 ///      2. Dual pre-populated `PK.seed || 0^48` buffers:
 ///           - Scratchpad A (0x000..0x085): `F` (102 B) and `H` (118 B)
 ///           - Scratchpad B (0x100..0x385): `T_14` (310 B) and `T_35` (646 B)
@@ -128,8 +130,9 @@ contract SLHDSASha2_128sOptimized is ISLHDSAVerifier {
     }
 
     /// @dev Core FIPS 205 FORS + 7-layer Hypertree verification in static scratchpad memory.
-    ///      Terminates the external call frame directly via `return(0x00, 32)`.
-    function _verifyCoreAndReturn(bytes32 pk, uint256 dWord, uint256 sigOff) internal view {
+    ///      Marked `private` because it directly overwrites `0x40`/`0x60` and terminates the
+    ///      external call frame via `return(0x00, 32)`.
+    function _verifyCoreAndReturn(bytes32 pk, uint256 dWord, uint256 sigOff) private view {
         assembly {
             let pkSeedWord := and(pk, 0xffffffffffffffffffffffffffffffff00000000000000000000000000000000)
 

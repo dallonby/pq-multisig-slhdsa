@@ -1,6 +1,7 @@
 repos:
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
+    # v8.30.1 pinned to immutable commit SHA
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e
     hooks:
       - id: gitleaks
         args: ["--config=.gitleaks.toml", "--redact"]

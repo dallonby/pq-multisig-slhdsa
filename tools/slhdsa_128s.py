@@ -68,12 +68,12 @@ class ADRS:
         w2: int = 0,
         w3: int = 0,
     ) -> None:
-        self.layer = layer
-        self.tree = tree
-        self.type = type_
-        self.w1 = w1
-        self.w2 = w2
-        self.w3 = w3
+        self.layer = layer & 0xFFFFFFFF
+        self.tree = tree & 0xFFFFFFFFFFFFFFFF
+        self.type = type_ & 0xFFFFFFFF
+        self.w1 = w1 & 0xFFFFFFFF
+        self.w2 = w2 & 0xFFFFFFFF
+        self.w3 = w3 & 0xFFFFFFFF
 
     def copy(self) -> "ADRS":
         return ADRS(self.layer, self.tree, self.type, self.w1, self.w2, self.w3)
@@ -492,7 +492,8 @@ def slh_sign_internal(m_prime: bytes, sk: bytes, addrnd: Optional[bytes] = None)
     sig_fors, pk_fors = _fors_sign(md, sk_seed, prefix, fors_adrs)
     sig_ht = _ht_sign(pk_fors, sk_seed, prefix, idx_tree, idx_leaf)
     sig = r + sig_fors + sig_ht
-    assert len(sig) == SIG_BYTES
+    if len(sig) != SIG_BYTES:
+        raise RuntimeError(f"Unexpected SLH-DSA signature length: {len(sig)}")
     return sig
 
 
@@ -500,6 +501,8 @@ def slh_sign(message: bytes, ctx: bytes, sk: bytes, addrnd: Optional[bytes] = No
     """Algorithm 22: pure external SLH-DSA-SHA2-128s signing."""
     if len(ctx) > 255:
         raise ValueError("Context string length must be <= 255 bytes")
+    if not hedged and addrnd is not None:
+        raise ValueError("addrnd cannot be provided when hedged=False")
     if addrnd is None and hedged:
         addrnd = secrets.token_bytes(N)
     m_prime = b"\x00" + bytes([len(ctx)]) + ctx + message

@@ -9,15 +9,15 @@ import {MockFastVerifier, MockTarget} from "./PQMultisigSecurity.t.sol";
 
 /// @notice Stateful differential fuzz handler driving `PQMultisigWalletPOC` and
 ///         `PQMultisigWalletOptimized` in strict lockstep across arbitrary governance,
-///         proposal, approval, timelock, pause, cancel, and external-call sequences.
+///         content-addressed proposal, approval, staged cancel, timelock, pause, and call sequences.
 contract DualWalletHandler is Test {
     PQMultisigWalletPOC public poc;
     PQMultisigWalletOptimized public opt;
     MockFastVerifier public verifier;
     MockTarget public target;
 
-    uint64 public ghostLastEpoch = 1;
     uint256 public ghostKeyCounter = 100;
+    uint256 public ghostSaltCounter = 1;
 
     constructor(PQMultisigWalletPOC _poc, PQMultisigWalletOptimized _opt, MockFastVerifier _v, MockTarget _t) {
         poc = _poc;
@@ -53,16 +53,18 @@ contract DualWalletHandler is Test {
             poc.executeDirect(act, dl, _signFor(poc, dPoc, "PQMultisig:v1:Direct", poc.threshold()));
             opt.executeDirect(act, dl, _signFor(opt, dOpt, "PQMultisig:v1:Direct", opt.threshold()));
         } else {
-            // Propose -> approveBatch (if threshold > 1) -> warp -> executeProposal on BOTH
-            uint64 pidPoc = poc.nextProposalId();
-            uint64 pidOpt = opt.nextProposalId();
-            bytes32 dPoc = poc.proposalDigest(poc.signerEpoch(), pidPoc, poc.hashAction(act), dl);
-            bytes32 dOpt = opt.proposalDigest(opt.signerEpoch(), pidOpt, opt.hashAction(act), dl);
+            bytes32 salt = sha256(abi.encode("INV_SALT", ++ghostSaltCounter));
+            bytes32 ahPoc = poc.hashAction(act);
+            bytes32 ahOpt = opt.hashAction(act);
+            bytes32 pidPoc = poc.computeProposalId(poc.signerEpoch(), ahPoc, dl, salt);
+            bytes32 pidOpt = opt.computeProposalId(opt.signerEpoch(), ahOpt, dl, salt);
+            bytes32 dPoc = poc.proposalDigest(poc.signerEpoch(), pidPoc, ahPoc, dl);
+            bytes32 dOpt = opt.proposalDigest(opt.signerEpoch(), pidOpt, ahOpt, dl);
             IPQMultisigWallet.SignerProof[] memory pPoc = _signFor(poc, dPoc, "PQMultisig:v1:Proposal", poc.threshold());
             IPQMultisigWallet.SignerProof[] memory pOpt = _signFor(opt, dOpt, "PQMultisig:v1:Proposal", opt.threshold());
 
-            poc.propose(pidPoc, act, dl, pPoc[0]);
-            opt.propose(pidOpt, act, dl, pOpt[0]);
+            poc.propose(salt, act, dl, pPoc[0]);
+            opt.propose(salt, act, dl, pOpt[0]);
 
             if (pPoc.length > 1) {
                 IPQMultisigWallet.SignerProof[] memory restPoc = new IPQMultisigWallet.SignerProof[](pPoc.length - 1);
@@ -135,7 +137,6 @@ contract DualWalletHandler is Test {
         uint8 maxT = poc.signerCount();
         if (minT > maxT) return;
         uint8 nextT = uint8(bound(rawThresh, minT, maxT));
-        // Keep invariant tests fast by bounding active threshold <= 8
         if (nextT > 8) nextT = 8;
         if (nextT < minT) nextT = minT;
 
@@ -196,6 +197,7 @@ contract DualWalletHandler is Test {
 
     function executeExternalCall(uint256 val) external {
         if (poc.paused()) return;
+        val = val % 1e18;
         IPQMultisigWallet.CallSpec[] memory calls = new IPQMultisigWallet.CallSpec[](1);
         calls[0] = IPQMultisigWallet.CallSpec({
             target: address(target),
@@ -213,14 +215,14 @@ contract DualWalletHandler is Test {
         _execActionBoth(act);
     }
 
-    function proposeAndCancel(uint256 val) external {
+    function proposeAndStagedCancel(uint256 val) external {
         uint64 dl = uint64(block.timestamp + 3 days);
         IPQMultisigWallet.CallSpec[] memory calls = new IPQMultisigWallet.CallSpec[](1);
         calls[0] = IPQMultisigWallet.CallSpec({
             target: address(target),
             value: 0,
             minGas: 0,
-            data: abi.encodeCall(MockTarget.ping, (val))
+            data: abi.encodeCall(MockTarget.ping, (val % 1e18))
         });
         IPQMultisigWallet.Action memory act = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.CALL,
@@ -230,23 +232,27 @@ contract DualWalletHandler is Test {
             param: 0
         });
 
-        uint64 pidPoc = poc.nextProposalId();
-        uint64 pidOpt = opt.nextProposalId();
-        bytes32 dPoc = poc.proposalDigest(poc.signerEpoch(), pidPoc, poc.hashAction(act), dl);
-        bytes32 dOpt = opt.proposalDigest(opt.signerEpoch(), pidOpt, opt.hashAction(act), dl);
-        poc.propose(pidPoc, act, dl, _signFor(poc, dPoc, "PQMultisig:v1:Proposal", 1)[0]);
-        opt.propose(pidOpt, act, dl, _signFor(opt, dOpt, "PQMultisig:v1:Proposal", 1)[0]);
+        bytes32 salt = sha256(abi.encode("INV_CANCEL", ++ghostSaltCounter));
+        bytes32 ahPoc = poc.hashAction(act);
+        bytes32 ahOpt = opt.hashAction(act);
+        bytes32 pidPoc = poc.computeProposalId(poc.signerEpoch(), ahPoc, dl, salt);
+        bytes32 pidOpt = opt.computeProposalId(opt.signerEpoch(), ahOpt, dl, salt);
+        bytes32 dPoc = poc.proposalDigest(poc.signerEpoch(), pidPoc, ahPoc, dl);
+        bytes32 dOpt = opt.proposalDigest(opt.signerEpoch(), pidOpt, ahOpt, dl);
+        poc.propose(salt, act, dl, _signFor(poc, dPoc, "PQMultisig:v1:Proposal", 1)[0]);
+        opt.propose(salt, act, dl, _signFor(opt, dOpt, "PQMultisig:v1:Proposal", 1)[0]);
 
-        bytes32 cPoc = poc.cancelDigest(poc.signerEpoch(), pidPoc, dl);
-        bytes32 cOpt = opt.cancelDigest(opt.signerEpoch(), pidOpt, dl);
-        poc.cancelProposal(pidPoc, dl, _signFor(poc, cPoc, "PQMultisig:v1:Cancel", poc.threshold()));
-        opt.cancelProposal(pidOpt, dl, _signFor(opt, cOpt, "PQMultisig:v1:Cancel", opt.threshold()));
+        // Exercise staged approveCancelBatch on both wallets!
+        bytes32 cPoc = poc.cancelDigest(poc.signerEpoch(), pidPoc);
+        bytes32 cOpt = opt.cancelDigest(opt.signerEpoch(), pidOpt);
+        poc.approveCancelBatch(pidPoc, _signFor(poc, cPoc, "PQMultisig:v1:Cancel", poc.threshold()));
+        opt.approveCancelBatch(pidOpt, _signFor(opt, cOpt, "PQMultisig:v1:Cancel", opt.threshold()));
     }
 }
 
 /// @title PQMultisigInvariantTest
-/// @notice Formally asserts all security invariants (INV-1..INV-9) and strict lockstep state
-///         equivalence between `PQMultisigWalletPOC` and `PQMultisigWalletOptimized`.
+/// @notice Formally asserts all security invariants and strict lockstep state equivalence
+///         between `PQMultisigWalletPOC` and `PQMultisigWalletOptimized`.
 contract PQMultisigInvariantTest is Test {
     PQMultisigWalletPOC internal poc;
     PQMultisigWalletOptimized internal opt;
@@ -272,22 +278,18 @@ contract PQMultisigInvariantTest is Test {
     }
 
     function invariant_NoLockoutAndQuorumBounds() public view {
-        // INV-1: 1 <= threshold <= signerCount <= 64
         assertGe(poc.threshold(), 1);
         assertLe(poc.threshold(), poc.signerCount());
         assertLe(poc.signerCount(), 64);
-
-        // INV-2: 1 <= pauseThreshold <= threshold
         assertGe(poc.pauseThreshold(), 1);
         assertLe(poc.pauseThreshold(), poc.threshold());
     }
 
     function invariant_SignerBijectionAndSlotPopcount() public view {
-        // INV-3: popcount(activeSlotMask) == signerCount, all active keys non-zero & unique
         uint64 mask = poc.activeSlotMask();
         uint256 pop = 0;
         for (uint256 s = 0; s < 64; ++s) {
-            if ((mask & (uint64(1) << s)) != 0) ++pop;
+            if ((mask & (uint64(1) << uint64(s))) != 0) ++pop;
         }
         assertEq(pop, poc.signerCount());
 
@@ -297,12 +299,11 @@ contract PQMultisigInvariantTest is Test {
             assertTrue(signers[i] != bytes32(0));
             (bool active, uint8 slot) = poc.signerSlotOf(signers[i]);
             assertTrue(active);
-            assertTrue((mask & (uint64(1) << slot)) != 0);
+            assertTrue((mask & (uint64(1) << uint64(slot))) != 0);
         }
     }
 
     function invariant_POC_And_Optimized_StrictStateEquivalence() public view {
-        // INV-9: POC and Assembly-Optimized wallets stay 100% state-identical across every transition!
         assertEq(poc.signerEpoch(), opt.signerEpoch(), "epoch diverged");
         assertEq(poc.threshold(), opt.threshold(), "threshold diverged");
         assertEq(poc.pauseThreshold(), opt.pauseThreshold(), "pauseThreshold diverged");
@@ -310,7 +311,6 @@ contract PQMultisigInvariantTest is Test {
         assertEq(poc.activeSlotMask(), opt.activeSlotMask(), "activeSlotMask diverged");
         assertEq(poc.paused(), opt.paused(), "paused diverged");
         assertEq(poc.executionDelay(), opt.executionDelay(), "executionDelay diverged");
-        assertEq(poc.nextProposalId(), opt.nextProposalId(), "nextProposalId diverged");
         assertEq(poc.directNonce(), opt.directNonce(), "directNonce diverged");
         assertEq(poc.pauseNonce(), opt.pauseNonce(), "pauseNonce diverged");
 

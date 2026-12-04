@@ -3,69 +3,68 @@
 ## 1. Security Goals (Authentication & Access Control)
 This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wallet** whose entire authentication and access-control root of trust is **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (stateless hash-based signatures, NIST Category 1 — 128-bit post-quantum security relying solely on SHA-256).
 
-### Core Design Principles
+### Core Design Principles (Red-Team Hardened)
 1. **Zero ECDSA / Zero `msg.sender` Trust**:
    - `ecrecover` is completely absent from the codebase.
-   - `msg.sender` has **zero** authorization or authentication power. Any untrusted relayer or EOA may pay gas to broadcast signed payloads.
+   - `msg.sender` has **zero** authorization or authentication power. Any untrusted relayer may pay gas to broadcast signed payloads.
    - Even proposal creation (`propose`) requires a valid SLH-DSA signature from an active signer, preventing unauthenticated storage spam and DoS.
 2. **Minimal Trusted Computing Base (Immutable Vault)**:
    - No proxy pattern, no upgradeability, no `delegatecall`, no `selfdestruct`, no arbitrary `fallback` forwarding, no external module hooks.
    - The SLH-DSA verifier address (`VERIFIER`) is `immutable` and verified to have non-empty runtime code at construction.
-   - Key rotation, threshold changes, and emergency pause are built in as strongly-typed governance actions; migrating to a future algorithm or verifier version is done via explicit quorum-approved asset transfer to a newly deployed vault.
-3. **Strict Cryptographic Domain Separation (FIPS 205 Pure Mode + SHA-256)**:
+3. **Content-Addressed Proposals (`bytes32 proposalId`) + Idempotent `propose`**:
+   - Eliminates single-signer sequential counter front-running DoS on timelocked wallets:
+     `proposalId = sha256(abi.encode(TYPEHASH_PROPOSAL_ID, domainSeparator(), epoch, actionHash, deadline, salt))`
+   - Honest signers choose a fresh 32-byte `salt` off-chain; compromised signers spamming proposals under other salts cannot collide with or invalidate pre-signed proposals or approvals.
+   - If a compromised signer observes `(salt, action, deadline)` in the mempool and front-runs `propose` with their own valid signature, the honest signer's `propose(salt, ...)` seamlessly degrades into recording their approval instead of reverting.
+4. **Staged Cancellation (`approveCancel` / `approveCancelBatch`)**:
+   - Scales cancellation of timelocked proposals up to `64-of-64` signers (1 SLH-DSA signature per tx) alongside single-tx atomic `cancelProposal`.
+5. **Strict Cryptographic Domain Separation (FIPS 205 Pure Mode + SHA-256)**:
    - Every signature is verified under **FIPS 205 Algorithm 24 (`slh_verify`) Pure SLH-DSA** with distinct versioned context strings (`ctx`):
      - `PQMultisig:v1:Proposal` — creating or approving a staged proposal
      - `PQMultisig:v1:Direct` — single-transaction atomic execution (`executionDelay == 0` only)
-     - `PQMultisig:v1:Cancel` — quorum cancellation of a pending proposal
+     - `PQMultisig:v1:Cancel` — staged or atomic quorum cancellation of a pending proposal
      - `PQMultisig:v1:EmergencyPause` — immediate circuit-breaker pause
      - `PQMultisig:v1:ERC1271` — EIP-1271 off-chain signature verification
-   - Every signed 32-byte message digest `M` uses SHA-256 over canonical ABI-encoded structured fields (no `abi.encodePacked` collisions), dynamically binding:
-     - `block.chainid` (recomputed at call time — protects against chain forks)
-     - `address(this)` (protects against cross-wallet replay)
-     - `signerEpoch` (monotonically incremented on every signer-set or threshold change — atomically invalidates all stale proposals and in-flight signatures)
-     - `proposalId` or `directNonce` or `pauseNonce` (strict replay protection)
-     - `deadline` (mandatory non-zero expiration on all wallet actions)
-     - `actionHash` (canonical SHA-256 commitment to `ProposalKind` and all typed parameters)
-4. **Hard Separation Between External Calls and Governance**:
-   - External calls (`CALL`, `BATCH_CALL`) **strictly forbid** `target == address(this)` and `target == address(0)` and use `CALL` only (never `DELEGATECALL`).
-   - Governance operations (`ADD_SIGNER`, `REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_THRESHOLD`, `SET_PAUSE_THRESHOLD`, `SET_EXECUTION_DELAY`, `SET_PAUSED`) are dedicated `ProposalKind` variants with explicit typed parameters and cannot be triggered via opaque external calldata.
-5. **Dual Execution Modes (Staged + Atomic Direct)**:
-   - **Staged (`propose` -> `approve` / `approveBatch` -> `executeProposal`)**: Allows arbitrary quorum sizes (up to `MAX_SIGNERS = 64`) without hitting single-tx gas caps (e.g. EIP-7825 16.77M), supports air-gapped asynchronous signing, and enforces optional `executionDelay` timelocks.
-   - **Atomic Direct (`executeDirect`)**: Allows single-transaction M-of-N execution when `executionDelay == 0`. Strictly reverts with `TimelockActive()` if `executionDelay > 0`, ensuring timelocks cannot be bypassed.
-6. **Non-Brickable Emergency Pause**:
-   - `emergencyPause` requires `pauseThreshold` distinct active signers (`1 <= pauseThreshold <= threshold`) and is exempt from `executionDelay` so defenders can halt outgoing funds immediately.
-   - While `paused == true`, external calls (`CALL`, `BATCH_CALL`) and `ERC-1271` verification are blocked, **but full-quorum (`threshold`) governance actions (`REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_THRESHOLD`, `SET_PAUSED(false)`, etc.) remain enabled** so a compromised key or pause can never brick the vault.
-7. **Relayer & EVM Execution Hardening**:
-   - Strict Checks-Effects-Interactions (CEI) + storage reentrancy guard (`_locked` = 1/2).
-   - **All-or-nothing atomicity**: Any failed subcall reverts the entire transaction, preventing a malicious relayer from burning a proposal via gas starvation.
-   - **EIP-150 63/64 `minGas` guard**: Optional per-call `minGas` verified against `gasleft()` prior to the external call (`gasleft() >= minGas + (minGas / 63) + 256`).
-   - **Returnbomb defense**: External call assembly discards unbounded success returndata (`retSize = 0`) and caps bubbled revert data to `MAX_REVERT_BYTES = 1024`.
-   - **Non-reverting verifier contract**: Malformed signature lengths (`!= 7856`) or invalid `ctx` lengths (`> 255`) return `false` without reverting. Inside the verifier, SHA-256 precompile (`0x02`) call failures (which occur solely on OOG) explicitly `revert`, preventing gas-starvation forgery.
+   - Every signed 32-byte message digest `M` uses SHA-256 over canonical ABI-encoded structured fields, dynamically binding `block.chainid` (hard-fork safe), `address(this)`, `signerEpoch`, `proposalId`/nonces, `deadline`, and `actionHash`.
+6. **Hard Governance Isolation & Watchtower Visibility**:
+   - External calls (`CALL`, `BATCH_CALL`) **strictly forbid** `target == address(this)` and `target == address(0)` and use `CALL` only.
+   - Governance operations (`ADD_SIGNER`, `REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_THRESHOLD`, `SET_PAUSE_THRESHOLD`, `SET_EXECUTION_DELAY`, `SET_PAUSED`) are dedicated `ProposalKind` variants with zero unused fields permitted.
+   - Full `Action` payloads are emitted in `ProposalCreated` and `DirectExecuted` logs so off-chain watchtowers do not depend on raw relayer calldata decoding (mitigating lazy-calldata negative nested offset obfuscation).
+7. **Non-Brickable Emergency Pause**:
+   - `emergencyPause` requires `pauseThreshold` distinct active signers (`1 <= pauseThreshold <= threshold`) and is exempt from `executionDelay`.
+   - While `paused == true`, external calls (`CALL`, `BATCH_CALL`) and `ERC-1271` verification are blocked, **but full-quorum (`threshold`) governance actions remain live**.
+   - **Operational recovery ordering**: always execute `REMOVE_SIGNER` / `REPLACE_SIGNER` (bumping `signerEpoch`) **before** `SET_PAUSED(0)` when evicting a compromised signer with `pauseThreshold == 1`.
+8. **EVM & Relayer Execution Hardening**:
+   - Strict Checks-Effects-Interactions (CEI) + storage reentrancy lock (`_config` lock byte re-read post-body).
+   - **All-or-nothing atomicity**: any failed subcall reverts the entire transaction.
+   - **Overflow-free post-`calldatacopy` EIP-150 `minGas` guard**: copies calldata to memory first, accounts for upfront cold-account + ETH-value transfer costs (`3,100` / `37,100` gas), and checks `(rem - rem / 64) >= minGas` without integer overflow.
+   - **Explicit `quorumReached` flag**: eliminates `readyAt == 0` sentinel collision at `block.timestamp == 0`.
+   - **Returnbomb defense**: discards unbounded success returndata (`retSize = 0`) and caps bubbled revert data to `MAX_REVERT_BYTES = 1024`.
+   - **Verifier OOG safety**: malformed inputs return `false` without reverting; SHA-256 precompile or verifier `staticcall` failure (OOG) strictly reverts.
 
 ## 2. Formal Security Invariants
-The Foundry invariant test suite continuously asserts all of the following across arbitrary state transitions:
+Continuously asserted across `PQMultisigWalletPOC` and `PQMultisigWalletOptimized`:
 - `INV-1` (No Lockout): `1 <= threshold <= signerCount <= MAX_SIGNERS (64)` ALWAYS holds.
 - `INV-2` (Pause Quorum Bounds): `1 <= pauseThreshold <= threshold` ALWAYS holds.
 - `INV-3` (Signer Bijection): Every active signer has `pubKey != bytes32(0)`, unique `pubKey`, unique bit slot in `[0, 63]`, and `popcount(activeSlotMask) == signerCount`.
 - `INV-4` (Epoch Monotonicity): `signerEpoch` never decreases and increments on every signer-set or threshold mutation.
-- `INV-5` (No Stale Execution): No proposal with `proposal.epoch != signerEpoch`, `executed == true`, `canceled == true`, `block.timestamp > deadline`, `approvalCount < threshold`, or `block.timestamp < readyAt` can ever execute.
-- `INV-6` (No Duplicate Signer Weight): A single signer can contribute at most weight `1` to any proposal, direct execution, cancel, pause, or ERC-1271 check—even when generating multiple distinct randomized SLH-DSA signatures.
+- `INV-5` (No Stale Execution): No proposal with `proposal.epoch != signerEpoch`, `executed == true`, `canceled == true`, `block.timestamp > deadline`, `!quorumReached`, `approvalCount < threshold`, or `block.timestamp < readyAt` can ever execute.
+- `INV-6` (No Duplicate Signer Weight): A single signer can contribute at most weight `1` to any approval, cancel, direct execution, pause, or ERC-1271 check—even with re-randomized SLH-DSA signatures.
 - `INV-7` (No Timelock Bypass): Whenever `executionDelay > 0`, `executeDirect` MUST revert.
 - `INV-8` (Paused Blocks Outflow & ERC-1271): Whenever `paused == true`, external `CALL`/`BATCH_CALL` executions revert and `isValidSignature` returns `0xffffffff`.
-- `INV-9` (POC vs. Assembly Equivalence): For all inputs, `SLHDSASha2_128sReference` and `SLHDSASha2_128sOptimized` produce identical boolean results, and `PQMultisigWalletPOC` and `PQMultisigWalletOptimized` produce identical state transitions and revert semantics.
+- `INV-9` (POC == Assembly & Solar == Solc Equivalence): Reference vs. Optimized verifiers and POC vs. Optimized wallets maintain identical semantics under both Solar 0.3.1 and `solc 0.8.28 --via-ir`.
 
 ## 3. Threat Matrix
 | Threat | Mitigation |
 |---|---|
-| Quantum computer breaks ECDSA / secp256k1 | Zero ECDSA usage; pure FIPS 205 `SLH-DSA-SHA2-128s` + SHA-256 domain hashing |
-| Signature malleability / re-randomized SLH-DSA sig reuse | Deduplication by `signerSlot` bitmap (`uint64`), NEVER by signature hash; exact 7,856-byte check |
-| Cross-chain / hard-fork / cross-wallet replay | Dynamic `block.chainid` + `address(this)` in every SHA-256 digest |
-| Cross-action replay (e.g. ERC-1271 or Cancel replayed as Execute) | Separate FIPS 205 `ctx` strings AND separate SHA-256 typehashes |
+| Quantum break of ECDSA / secp256k1 | Zero ECDSA usage; pure FIPS 205 `SLH-DSA-SHA2-128s` + SHA-256 domain hashing |
+| Single-signer `proposalId` front-running DoS on timelocked vault | Content-addressed `bytes32 proposalId` (`salt`) + idempotent `propose` |
+| Large-quorum timelocked cancellation hitting block gas limit | Staged `approveCancel` / `approveCancelBatch` (1 SLH-DSA sig per tx up to 64-of-64) |
+| Signature malleability / re-randomized SLH-DSA sig reuse | Deduplication by `signerSlot` bitmap (`uint64`); exact 7,856-byte check |
+| Cross-chain / hard-fork / cross-wallet / cross-action replay | Dynamic `block.chainid` + `address(this)` + separate FIPS 205 `ctx` & SHA-256 typehashes |
 | Removed signer executing or approving old proposal | `signerEpoch` bump invalidates all prior-epoch proposals and signatures atomically |
-| Blind-signed external call mutating wallet config | `target == address(this)` strictly forbidden in external calls; typed governance proposals only |
-| Malicious relayer starving gas to consume proposal | Atomic revert on subcall failure + EIP-150 `minGas` check + OOG revert on SHA-256 precompile |
-| Malicious target returning 10MB returndata (returnbomb) | Zero-copy success return buffer + 1024-byte capped revert bubbling |
-| Unauthenticated proposal spam / storage DoS | `propose()` requires valid SLH-DSA signature from an active signer |
-| Reentrancy during external call | CEI (`executed = true` / `nonce++` before call) + storage reentrancy lock |
-| Compromised signer attempting permanent pause DoS | Full-quorum governance (`REMOVE_SIGNER` + `SET_PAUSED(false)`) remains live while paused |
-| Signer key compromise (t < M keys) | Cannot meet quorum `M`; remaining honest signers remove/replace compromised key, bumping `signerEpoch` |
+| Relayer gas-starvation under-forwarding `minGas` | Post-`calldatacopy` overflow-free EIP-150 check covering cold target & ETH transfer costs |
+| Relayer obfuscating calldata via negative nested ABI offsets | Full `Action` emitted directly in `ProposalCreated` / `DirectExecuted` logs |
+| Malicious target returning 100 KB+ returndata (returnbomb) | Zero-copy success return buffer + 1,024-byte capped revert bubbling |
+| Reentrancy during external call | CEI + storage reentrancy lock (`_config` re-read post-body) |
+| Off-chain keyfile TOCTOU / blind signing / repo secret leak | Atomic `0o600` `O_EXCL | O_NOFOLLOW` keygen, `sign-action` CLI, SHA-pinned Gitleaks CI + ACVP SHA-256 lock |

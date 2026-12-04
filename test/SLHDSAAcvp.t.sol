@@ -140,54 +140,81 @@ contract SLHDSAAcvpTest is Test {
         }
     }
 
+    function test_VerifyDigest32_ValidSignatureParityAndGas() public view {
+        string memory json = vm.readFile("test/vectors/multisig_fixtures.json");
+        bytes32 pk = json.readBytes32(".pubKeys[0]");
+        bytes32 dig = json.readBytes32(".opt.digestDir0");
+        bytes memory sig = json.readBytes(".opt.sigDir0S0");
+        bytes memory ctx = "PQMultisig:v1:Direct";
+
+        assertTrue(refVerifier.verify(pk, abi.encodePacked(dig), ctx, sig));
+        assertTrue(optVerifier.verify(pk, abi.encodePacked(dig), ctx, sig));
+
+        uint256 g0 = gasleft();
+        bool r = refVerifier.verifyDigest32(pk, dig, ctx, sig);
+        uint256 gasRef = g0 - gasleft();
+
+        uint256 g1 = gasleft();
+        bool o = optVerifier.verifyDigest32(pk, dig, ctx, sig);
+        uint256 gasOpt = g1 - gasleft();
+
+        assertTrue(r);
+        assertTrue(o);
+        console2.log("Reference verifyDigest32 gas:", gasRef);
+        console2.log("Optimized verifyDigest32 gas:", gasOpt);
+    }
+
     // =========================================================================
     // Internal Helpers
     // =========================================================================
 
     function _runAcvpSigVer(ISLHDSAVerifier verifier, string memory label) internal view {
         string memory json = vm.readFile("test/vectors/acvp/sha2_128s_sigVer.json");
-        uint256 checked = 0;
         uint256 validGasTotal = 0;
         uint256 validCount = 0;
-
-        uint256[2] memory groupIndices = [uint256(0), uint256(2)];
         for (uint256 gi = 0; gi < 2; ++gi) {
-            uint256 gIdx = groupIndices[gi];
-            string memory gPath = string.concat(".testGroups[", vm.toString(gIdx), "]");
-            string memory iface = json.readString(string.concat(gPath, ".signatureInterface"));
-            bool isExternal = keccak256(bytes(iface)) == keccak256("external");
+            (uint256 gasSum, uint256 count) = _runSigVerGroup(verifier, json, label, gi * 2);
+            validGasTotal += gasSum;
+            validCount += count;
+        }
+        assertGt(validCount, 0);
+        console2.log(string.concat(label, " ACVP sigVer 28/28 PASS | avg valid gas:"), validGasTotal / validCount);
+    }
 
-            for (uint256 ti = 0; ti < 14; ++ti) {
-                string memory tPath = string.concat(gPath, ".tests[", vm.toString(ti), "]");
-                bytes32 pk = json.readBytes32(string.concat(tPath, ".pk"));
-                bytes memory msgBytes = json.readBytes(string.concat(tPath, ".message"));
-                bytes memory sig = json.readBytes(string.concat(tPath, ".signature"));
-                bool expected = json.readBool(string.concat(tPath, ".testPassed"));
-
-                bool actual;
-                uint256 g0 = gasleft();
-                if (isExternal) {
-                    bytes memory ctx = _readHexOrEmpty(json, string.concat(tPath, ".context"));
-                    actual = verifier.verify(pk, msgBytes, ctx, sig);
-                } else {
-                    actual = verifier.verifyInternal(pk, msgBytes, sig);
-                }
-                uint256 used = g0 - gasleft();
-
-                assertEq(
-                    actual,
-                    expected,
-                    string.concat(label, " sigVer mismatch g=", vm.toString(gIdx), " t=", vm.toString(ti))
-                );
-                if (expected) {
-                    validGasTotal += used;
-                    validCount += 1;
-                }
-                checked += 1;
+    function _runSigVerGroup(ISLHDSAVerifier verifier, string memory json, string memory label, uint256 gIdx)
+        internal view returns (uint256 gasSum, uint256 count)
+    {
+        string memory gPath = string.concat(".testGroups[", vm.toString(gIdx), "]");
+        string memory iface = json.readString(string.concat(gPath, ".signatureInterface"));
+        bool isExternal = keccak256(bytes(iface)) == keccak256("external");
+        for (uint256 ti = 0; ti < 14; ++ti) {
+            (bool expected, uint256 used) = _runSigVerCase(verifier, json, label, gPath, gIdx, ti, isExternal);
+            if (expected) {
+                gasSum += used;
+                count += 1;
             }
         }
-        assertEq(checked, 28, "Expected 28 ACVP sigVer vectors");
-        console2.log(string.concat(label, " ACVP sigVer 28/28 PASS | avg valid gas:"), validGasTotal / validCount);
+    }
+
+    function _runSigVerCase(
+        ISLHDSAVerifier verifier, string memory json, string memory label,
+        string memory gPath, uint256 gIdx, uint256 ti, bool isExternal
+    ) internal view returns (bool expected, uint256 used) {
+        string memory tPath = string.concat(gPath, ".tests[", vm.toString(ti), "]");
+        bytes32 pk = json.readBytes32(string.concat(tPath, ".pk"));
+        bytes memory msgBytes = json.readBytes(string.concat(tPath, ".message"));
+        bytes memory sig = json.readBytes(string.concat(tPath, ".signature"));
+        expected = json.readBool(string.concat(tPath, ".testPassed"));
+        bool actual;
+        uint256 g0 = gasleft();
+        if (isExternal) {
+            bytes memory ctx = _readHexOrEmpty(json, string.concat(tPath, ".context"));
+            actual = verifier.verify(pk, msgBytes, ctx, sig);
+        } else {
+            actual = verifier.verifyInternal(pk, msgBytes, sig);
+        }
+        used = g0 - gasleft();
+        assertEq(actual, expected, string.concat(label, " sigVer mismatch g=", vm.toString(gIdx), " t=", vm.toString(ti)));
     }
 
     function _runAcvpSigGen(ISLHDSAVerifier verifier, string memory label) internal view {
@@ -206,7 +233,7 @@ contract SLHDSAAcvpTest is Test {
                 string memory tPath = string.concat(gPath, ".tests[", vm.toString(ti), "]");
                 bytes memory sk = json.readBytes(string.concat(tPath, ".sk"));
                 bytes32 pk;
-                assembly {
+                assembly ("memory-safe") {
                     pk := mload(add(sk, 64))
                 }
                 bytes memory msgBytes = json.readBytes(string.concat(tPath, ".message"));

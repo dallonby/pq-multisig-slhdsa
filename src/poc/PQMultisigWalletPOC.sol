@@ -7,20 +7,13 @@ import {ISLHDSAVerifier} from "../interfaces/ISLHDSAVerifier.sol";
 /// @title PQMultisigWalletPOC
 /// @notice Clean, audit-first Solidity POC of a zero-ECDSA post-quantum EVM multisig wallet
 ///         using NIST FIPS 205 SLH-DSA-SHA2-128s for authentication and access control.
-/// @dev Security-by-design guarantees:
-///      - ZERO `ecrecover` / ZERO `msg.sender` privileges (relayers are completely untrusted).
-///      - Immutable verifier, non-upgradeable vault, ZERO `delegatecall`, ZERO `selfdestruct`.
-///      - Hard separation between external calls (forbidding `target == address(this)`) and
-///        explicitly typed governance actions.
-///      - Separate FIPS 205 context strings and SHA-256 domain typehashes per action class.
-///      - Dynamic `block.chainid` binding (hard-fork safe) + `signerEpoch` invalidation on every
-///        signer-set or threshold mutation.
-///      - Dual execution paths: staged async proposals (arbitrary M <= 64, timelock-ready) and
-///        single-tx atomic `executeDirect` (strictly disabled when `executionDelay > 0`).
-///      - Non-brickable emergency pause: blocks outgoing calls & EIP-1271 while keeping full-quorum
-///        governance live for signer removal/replacement and unpause.
-///      - Reentrancy lock, strict CEI, all-or-nothing execution, EIP-150 `minGas` enforcement, and
-///        returnbomb-capped revert bubbling.
+/// @dev Hardened after independent 4-agent adversarial red-team audit:
+///      - Content-addressed deterministic `bytes32 proposalId` (`salt`) + idempotent `propose`
+///        eliminates single-signer `nextProposalId` front-running DoS on timelocked vaults.
+///      - Staged `approveCancel` / `approveCancelBatch` scales proposal cancellation up to 64-of-64.
+///      - Explicit `quorumReached` flag eliminates `readyAt == 0` genesis-timestamp edge cases.
+///      - Post-`calldatacopy`, overflow-free EIP-150 `minGas` guard prevents relayer gas starvation.
+///      - Full `Action` emitted in `ProposalCreated` / `DirectExecuted` for watchtower integrity.
 contract PQMultisigWalletPOC is IPQMultisigWallet {
     // =========================================================================
     // Constants & Cryptographic Domain Separation
@@ -31,6 +24,8 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     uint64 public constant MAX_EXECUTION_DELAY = 30 days;
     uint256 internal constant MAX_REVERT_BYTES = 1024;
     uint256 internal constant ERC1271_PROOF_STRIDE = 7888; // 32-byte pk + 7856-byte sig
+    uint256 internal constant CALL_OVERHEAD_ZERO_VALUE = 3_100;
+    uint256 internal constant CALL_OVERHEAD_WITH_VALUE = 37_100;
 
     bytes4 internal constant EIP1271_MAGICVALUE = 0x1626ba7e;
     bytes4 internal constant EIP1271_INVALID = 0xffffffff;
@@ -52,12 +47,14 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         0x7231e203ab2cec3850c475349b59282eeae2bad494db205edbeca5c9c222e3bc;
     bytes32 public constant TYPEHASH_ACTION =
         0x642bcde8682258fb50c77cfb781600b20a33180d75c7a79d3827b4e83cfd2de3;
+    bytes32 public constant TYPEHASH_PROPOSAL_ID =
+        0xb12af1c76b05d5857fa7618efb49b55b3966804075ff6dd4e9b901d66c373ebd;
     bytes32 public constant TYPEHASH_PROPOSAL =
-        0xd2a61d74d333172e16a87856125a3af24c5f277ac6f7614e59da44f7a7800cf4;
+        0xeebe56b672debafb95a669ac92c8d2f06b264427103dc85b154971fc0d3d6003;
     bytes32 public constant TYPEHASH_DIRECT =
         0x8067a3a27e8ee4b9efb5978bff5a40e1287803a3c6cd42cc798615670e3eb811;
     bytes32 public constant TYPEHASH_CANCEL =
-        0x0265db3bd2165aab3eb52f24ccccd3d7a850c7c9ada0ef55c28ac02c4e47798b;
+        0x211cca581d1b8f6637449d9533d74703fe759962eb891c2a8b724b69e06fb47d;
     bytes32 public constant TYPEHASH_PAUSE =
         0xb3b9368c899cb211b4a51d405f42816e3e72153cc40baf33da6597a728a78ce3;
     bytes32 public constant TYPEHASH_ERC1271 =
@@ -80,7 +77,6 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     bool public override paused;
     uint64 public override activeSlotMask;
     uint64 public override executionDelay;
-    uint64 public override nextProposalId;
     uint64 public override directNonce;
     uint64 public override pauseNonce;
 
@@ -92,8 +88,8 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     /// @dev SLH-DSA pubkey => slot + 1 (0 means inactive).
     mapping(bytes32 => uint8) private _pubKeyToSlotPlusOne;
 
-    /// @dev Proposal ID => Proposal state.
-    mapping(uint64 => ProposalView) private _proposals;
+    /// @dev Content-addressed proposal ID => Proposal state.
+    mapping(bytes32 => ProposalView) private _proposals;
 
     // =========================================================================
     // Modifiers
@@ -140,7 +136,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             if (_pubKeyToSlotPlusOne[pk] != 0) revert DuplicateSigner();
             _slotToPubKey[i] = pk;
             _pubKeyToSlotPlusOne[pk] = uint8(i + 1);
-            mask |= uint64(1) << i;
+            mask |= uint64(1) << uint64(i);
         }
         activeSlotMask = mask;
     }
@@ -195,26 +191,34 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint256 idx = 0;
         uint64 mask = activeSlotMask;
         for (uint256 slot = 0; slot < MAX_SIGNERS; ++slot) {
-            if ((mask & (uint64(1) << slot)) != 0) {
+            if ((mask & (uint64(1) << uint64(slot))) != 0) {
                 signers[idx++] = _slotToPubKey[slot];
             }
         }
     }
 
-    function getProposal(uint64 proposalId) external view override returns (ProposalView memory) {
+    function getProposal(bytes32 proposalId) external view override returns (ProposalView memory) {
         return _proposals[proposalId];
     }
 
-    function hasApproved(uint64 proposalId, bytes32 pubKey) external view override returns (bool) {
+    function hasApproved(bytes32 proposalId, bytes32 pubKey) external view override returns (bool) {
         uint8 sp1 = _pubKeyToSlotPlusOne[pubKey];
         if (sp1 == 0) return false;
         ProposalView storage p = _proposals[proposalId];
         if (p.epoch == 0 || p.epoch != signerEpoch) return false;
-        return (p.approvalMask & (uint64(1) << (sp1 - 1))) != 0;
+        return (p.approvalMask & (uint64(1) << uint64(sp1 - 1))) != 0;
+    }
+
+    function hasApprovedCancel(bytes32 proposalId, bytes32 pubKey) external view override returns (bool) {
+        uint8 sp1 = _pubKeyToSlotPlusOne[pubKey];
+        if (sp1 == 0) return false;
+        ProposalView storage p = _proposals[proposalId];
+        if (p.epoch == 0 || p.epoch != signerEpoch) return false;
+        return (p.cancelMask & (uint64(1) << uint64(sp1 - 1))) != 0;
     }
 
     // =========================================================================
-    // SHA-256 Digest Helpers
+    // SHA-256 Digest & Proposal ID Helpers
     // =========================================================================
 
     function domainSeparator() public view override returns (bytes32) {
@@ -245,7 +249,18 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         );
     }
 
-    function proposalDigest(uint64 epoch, uint64 proposalId, bytes32 actionHash, uint64 deadline)
+    function computeProposalId(uint64 epoch, bytes32 actionHash, uint64 deadline, bytes32 salt)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return sha256(
+            abi.encode(TYPEHASH_PROPOSAL_ID, domainSeparator(), uint256(epoch), actionHash, uint256(deadline), salt)
+        );
+    }
+
+    function proposalDigest(uint64 epoch, bytes32 proposalId, bytes32 actionHash, uint64 deadline)
         public
         view
         override
@@ -253,12 +268,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     {
         return sha256(
             abi.encode(
-                TYPEHASH_PROPOSAL,
-                domainSeparator(),
-                uint256(epoch),
-                uint256(proposalId),
-                actionHash,
-                uint256(deadline)
+                TYPEHASH_PROPOSAL, domainSeparator(), uint256(epoch), proposalId, actionHash, uint256(deadline)
             )
         );
     }
@@ -281,10 +291,8 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         );
     }
 
-    function cancelDigest(uint64 epoch, uint64 proposalId, uint64 deadline) public view override returns (bytes32) {
-        return sha256(
-            abi.encode(TYPEHASH_CANCEL, domainSeparator(), uint256(epoch), uint256(proposalId), uint256(deadline))
-        );
+    function cancelDigest(uint64 epoch, bytes32 proposalId) public view override returns (bytes32) {
+        return sha256(abi.encode(TYPEHASH_CANCEL, domainSeparator(), uint256(epoch), proposalId));
     }
 
     function pauseDigest(uint64 epoch, uint64 nonce, uint64 deadline) public view override returns (bytes32) {
@@ -297,25 +305,37 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     }
 
     // =========================================================================
-    // Staged Multisig Flow (Propose -> Approve -> Execute / Cancel)
+    // Staged Multisig Flow (Content-Addressed, Front-Run-Immune, Staged Cancel)
     // =========================================================================
 
-    function propose(
-        uint64 expectedProposalId,
-        Action calldata action,
-        uint64 deadline,
-        SignerProof calldata proposerProof
-    ) external override nonReentrant returns (uint64 proposalId) {
+    function propose(bytes32 salt, Action calldata action, uint64 deadline, SignerProof calldata proposerProof)
+        external
+        override
+        nonReentrant
+        returns (bytes32 proposalId)
+    {
         if (deadline == 0) revert ZeroDeadline();
         if (block.timestamp > deadline) revert DeadlineExpired();
-
-        proposalId = nextProposalId;
-        if (expectedProposalId != proposalId) revert UnexpectedProposalId();
 
         _validateAction(action);
         bytes32 actionHash = hashAction(action);
 
         uint64 epoch = signerEpoch;
+        proposalId = computeProposalId(epoch, actionHash, deadline, salt);
+        ProposalView storage existing = _proposals[proposalId];
+
+        // Idempotent handling: if another signer already created this exact content-addressed
+        // proposal (e.g., mempool front-run with the same salt), seamlessly record this signer's approval.
+        if (existing.epoch != 0) {
+            if (existing.executed) revert ProposalAlreadyExecuted();
+            if (existing.canceled) revert ProposalAlreadyCanceled();
+            if (existing.epoch != epoch) revert StaleEpoch();
+            if (existing.actionHash != actionHash) revert ActionHashMismatch();
+            bytes32 existingDigest = proposalDigest(epoch, proposalId, actionHash, deadline);
+            _recordApproval(proposalId, existing, existingDigest, proposerProof);
+            return proposalId;
+        }
+
         uint8 sp1 = _pubKeyToSlotPlusOne[proposerProof.pubKey];
         if (sp1 == 0) revert SignerNotActive();
 
@@ -324,9 +344,14 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             revert InvalidSignature();
         }
 
-        nextProposalId = proposalId + 1;
-        uint64 bit = uint64(1) << (sp1 - 1);
-        uint64 readyAt = threshold == 1 ? uint64(block.timestamp) + executionDelay : 0;
+        uint64 bit = uint64(1) << uint64(sp1 - 1);
+        bool reached = threshold == 1;
+        uint64 readyAt = 0;
+        if (reached) {
+            uint256 ready = block.timestamp + executionDelay;
+            if (ready > type(uint64).max) revert DeadlineExpired();
+            readyAt = uint64(ready);
+        }
 
         _proposals[proposalId] = ProposalView({
             actionHash: actionHash,
@@ -334,40 +359,38 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             deadline: deadline,
             readyAt: readyAt,
             approvalMask: bit,
+            cancelMask: 0,
             approvalCount: 1,
+            cancelCount: 0,
+            quorumReached: reached,
             executed: false,
             canceled: false
         });
 
-        emit ProposalCreated(proposalId, epoch, actionHash, action.kind, deadline, proposerProof.pubKey);
+        emit ProposalCreated(proposalId, epoch, actionHash, deadline, proposerProof.pubKey, action);
         emit ProposalApproved(proposalId, epoch, proposerProof.pubKey, 1, readyAt);
     }
 
-    function approve(uint64 proposalId, SignerProof calldata proof) external override nonReentrant {
-        ProposalView storage p = _loadApprovableProposal(proposalId);
+    function approve(bytes32 proposalId, SignerProof calldata proof) external override nonReentrant {
+        ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = proposalDigest(p.epoch, proposalId, p.actionHash, p.deadline);
         _recordApproval(proposalId, p, digest, proof);
     }
 
-    function approveBatch(uint64 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+    function approveBatch(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
         uint256 len = proofs.length;
         if (len == 0) revert InvalidProofCount();
-        ProposalView storage p = _loadApprovableProposal(proposalId);
+        ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = proposalDigest(p.epoch, proposalId, p.actionHash, p.deadline);
         for (uint256 i = 0; i < len; ++i) {
             _recordApproval(proposalId, p, digest, proofs[i]);
         }
     }
 
-    function executeProposal(uint64 proposalId, Action calldata action) external override nonReentrant {
-        ProposalView storage p = _proposals[proposalId];
-        if (p.epoch == 0) revert ProposalNotFound();
-        if (p.executed) revert ProposalAlreadyExecuted();
-        if (p.canceled) revert ProposalAlreadyCanceled();
-        if (p.epoch != signerEpoch) revert StaleEpoch();
-        if (block.timestamp > p.deadline) revert DeadlineExpired();
-        if (p.approvalCount < threshold) revert InsufficientApprovals();
-        if (p.readyAt == 0 || block.timestamp < p.readyAt) revert TimelockNotElapsed();
+    function executeProposal(bytes32 proposalId, Action calldata action) external override nonReentrant {
+        ProposalView storage p = _loadActiveProposal(proposalId);
+        if (!p.quorumReached || p.approvalCount < threshold) revert InsufficientApprovals();
+        if (block.timestamp < p.readyAt) revert TimelockNotElapsed();
 
         _validateAction(action);
         bytes32 actionHash = hashAction(action);
@@ -381,21 +404,26 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         emit ProposalExecuted(proposalId, execEpoch, actionHash);
     }
 
-    function cancelProposal(uint64 proposalId, uint64 deadline, SignerProof[] calldata proofs)
-        external
-        override
-        nonReentrant
-    {
-        if (deadline == 0) revert ZeroDeadline();
-        if (block.timestamp > deadline) revert DeadlineExpired();
+    function approveCancel(bytes32 proposalId, SignerProof calldata proof) external override nonReentrant {
+        ProposalView storage p = _loadActiveProposal(proposalId);
+        bytes32 digest = cancelDigest(p.epoch, proposalId);
+        _recordCancelApproval(proposalId, p, digest, proof);
+    }
 
-        ProposalView storage p = _proposals[proposalId];
-        if (p.epoch == 0) revert ProposalNotFound();
-        if (p.executed) revert ProposalAlreadyExecuted();
-        if (p.canceled) revert ProposalAlreadyCanceled();
-        if (p.epoch != signerEpoch) revert StaleEpoch();
+    function approveCancelBatch(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+        uint256 len = proofs.length;
+        if (len == 0) revert InvalidProofCount();
+        ProposalView storage p = _loadActiveProposal(proposalId);
+        bytes32 digest = cancelDigest(p.epoch, proposalId);
+        for (uint256 i = 0; i < len; ++i) {
+            if (p.canceled) revert ProposalAlreadyCanceled();
+            _recordCancelApproval(proposalId, p, digest, proofs[i]);
+        }
+    }
 
-        bytes32 digest = cancelDigest(p.epoch, proposalId, deadline);
+    function cancelProposal(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+        ProposalView storage p = _loadActiveProposal(proposalId);
+        bytes32 digest = cancelDigest(p.epoch, proposalId);
         _verifyThresholdProofs(digest, CTX_CANCEL, threshold, proofs);
 
         p.canceled = true;
@@ -428,7 +456,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         directNonce = nonce + 1;
 
         _dispatchAction(action);
-        emit DirectExecuted(nonce, epoch, actionHash);
+        emit DirectExecuted(nonce, epoch, actionHash, action);
     }
 
     function emergencyPause(uint64 deadline, SignerProof[] calldata proofs) external override nonReentrant {
@@ -470,7 +498,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             uint8 sp1 = _pubKeyToSlotPlusOne[pk];
             if (sp1 == 0) return EIP1271_INVALID;
 
-            uint64 bit = uint64(1) << (sp1 - 1);
+            uint64 bit = uint64(1) << uint64(sp1 - 1);
             if ((seenMask & bit) != 0) return EIP1271_INVALID;
             seenMask |= bit;
 
@@ -486,7 +514,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     // Internal Verification & Validation Helpers
     // =========================================================================
 
-    function _loadApprovableProposal(uint64 proposalId) internal view returns (ProposalView storage p) {
+    function _loadActiveProposal(bytes32 proposalId) internal view returns (ProposalView storage p) {
         p = _proposals[proposalId];
         if (p.epoch == 0) revert ProposalNotFound();
         if (p.executed) revert ProposalAlreadyExecuted();
@@ -495,13 +523,13 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (block.timestamp > p.deadline) revert DeadlineExpired();
     }
 
-    function _recordApproval(uint64 proposalId, ProposalView storage p, bytes32 digest, SignerProof calldata proof)
+    function _recordApproval(bytes32 proposalId, ProposalView storage p, bytes32 digest, SignerProof calldata proof)
         internal
     {
         uint8 sp1 = _pubKeyToSlotPlusOne[proof.pubKey];
         if (sp1 == 0) revert SignerNotActive();
 
-        uint64 bit = uint64(1) << (sp1 - 1);
+        uint64 bit = uint64(1) << uint64(sp1 - 1);
         if ((p.approvalMask & bit) != 0) revert AlreadyApproved();
 
         if (!VERIFIER.verifyDigest32(proof.pubKey, digest, CTX_PROPOSAL, proof.signature)) {
@@ -512,11 +540,42 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint8 newCount = p.approvalCount + 1;
         p.approvalCount = newCount;
 
-        if (p.readyAt == 0 && newCount >= threshold) {
-            p.readyAt = uint64(block.timestamp) + executionDelay;
+        if (!p.quorumReached && newCount >= threshold) {
+            uint256 ready = block.timestamp + executionDelay;
+            if (ready > type(uint64).max) revert DeadlineExpired();
+            p.quorumReached = true;
+            p.readyAt = uint64(ready);
         }
 
         emit ProposalApproved(proposalId, p.epoch, proof.pubKey, newCount, p.readyAt);
+    }
+
+    function _recordCancelApproval(
+        bytes32 proposalId,
+        ProposalView storage p,
+        bytes32 digest,
+        SignerProof calldata proof
+    ) internal {
+        uint8 sp1 = _pubKeyToSlotPlusOne[proof.pubKey];
+        if (sp1 == 0) revert SignerNotActive();
+
+        uint64 bit = uint64(1) << uint64(sp1 - 1);
+        if ((p.cancelMask & bit) != 0) revert AlreadyApprovedCancel();
+
+        if (!VERIFIER.verifyDigest32(proof.pubKey, digest, CTX_CANCEL, proof.signature)) {
+            revert InvalidSignature();
+        }
+
+        p.cancelMask |= bit;
+        uint8 newCount = p.cancelCount + 1;
+        p.cancelCount = newCount;
+
+        emit ProposalCancelApproved(proposalId, p.epoch, proof.pubKey, newCount);
+
+        if (newCount >= threshold) {
+            p.canceled = true;
+            emit ProposalCanceled(proposalId, p.epoch);
+        }
     }
 
     function _verifyThresholdProofs(
@@ -533,7 +592,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             uint8 sp1 = _pubKeyToSlotPlusOne[pk];
             if (sp1 == 0) revert SignerNotActive();
 
-            uint64 bit = uint64(1) << (sp1 - 1);
+            uint64 bit = uint64(1) << uint64(sp1 - 1);
             if ((seenMask & bit) != 0) revert DuplicateSigner();
             seenMask |= bit;
 
@@ -633,37 +692,51 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     }
 
     function _executeExternalCall(uint256 callIndex, CallSpec calldata c) internal {
-        // EIP-150 63/64 gas guard: ensure relayer cannot silently starve subcall gas
-        if (c.minGas > 0) {
-            if (gasleft() < c.minGas + (c.minGas / 63) + 256) {
-                revert InsufficientGasForCall();
-            }
-        }
-
-        // Returnbomb-safe CALL: copy zero bytes on success; cap revert data to MAX_REVERT_BYTES
+        // Copy calldata to memory BEFORE checking gasleft() so memory expansion & copy
+        // costs are already paid before the EIP-150 63/64 forwarded-gas check!
         address target = c.target;
         uint256 value = c.value;
+        uint256 minGas = c.minGas;
         bytes calldata data = c.data;
 
+        bool insufficientGas;
         bool success;
         bytes memory revertData;
+        uint256 overhead = value > 0 ? CALL_OVERHEAD_WITH_VALUE : CALL_OVERHEAD_ZERO_VALUE;
+
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, data.offset, data.length)
-            success := call(gas(), target, value, ptr, data.length, 0, 0)
-            if iszero(success) {
-                let rsize := returndatasize()
-                if gt(rsize, 1024) { rsize := 1024 }
-                revertData := ptr
-                mstore(revertData, rsize)
-                returndatacopy(add(revertData, 32), 0, rsize)
-                mstore(0x40, add(add(revertData, 32), and(add(rsize, 31), not(31))))
+
+            if gt(minGas, 0) {
+                let avail := gas()
+                switch gt(avail, overhead)
+                case 0 {
+                    insufficientGas := 1
+                }
+                default {
+                    let rem := sub(avail, overhead)
+                    if lt(sub(rem, shr(6, rem)), minGas) {
+                        insufficientGas := 1
+                    }
+                }
+            }
+
+            if iszero(insufficientGas) {
+                success := call(gas(), target, value, ptr, data.length, 0, 0)
+                if iszero(success) {
+                    let rsize := returndatasize()
+                    if gt(rsize, 1024) { rsize := 1024 }
+                    revertData := ptr
+                    mstore(revertData, rsize)
+                    returndatacopy(add(revertData, 32), 0, rsize)
+                    mstore(0x40, add(add(revertData, 32), and(add(rsize, 31), not(31))))
+                }
             }
         }
 
-        if (!success) {
-            revert ExternalCallFailed(callIndex, revertData);
-        }
+        if (insufficientGas) revert InsufficientGasForCall();
+        if (!success) revert ExternalCallFailed(callIndex, revertData);
     }
 
     function _addSigner(bytes32 newPubKey) internal {
@@ -674,7 +747,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint8 freeSlot = _findFirstFreeSlot();
         _slotToPubKey[freeSlot] = newPubKey;
         _pubKeyToSlotPlusOne[newPubKey] = freeSlot + 1;
-        activeSlotMask |= uint64(1) << freeSlot;
+        activeSlotMask |= uint64(1) << uint64(freeSlot);
         signerCount += 1;
 
         uint64 newEpoch = signerEpoch + 1;
@@ -690,7 +763,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint8 slot = sp1 - 1;
         delete _slotToPubKey[slot];
         delete _pubKeyToSlotPlusOne[oldPubKey];
-        activeSlotMask &= ~(uint64(1) << slot);
+        activeSlotMask &= ~(uint64(1) << uint64(slot));
         signerCount -= 1;
 
         uint64 newEpoch = signerEpoch + 1;
@@ -740,7 +813,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     function _findFirstFreeSlot() internal view returns (uint8) {
         uint64 mask = activeSlotMask;
         for (uint8 s = 0; s < MAX_SIGNERS; ++s) {
-            if ((mask & (uint64(1) << s)) == 0) return s;
+            if ((mask & (uint64(1) << uint64(s))) == 0) return s;
         }
         revert SignerLimitReached();
     }

@@ -8,22 +8,14 @@ import {ISLHDSAVerifier} from "../interfaces/ISLHDSAVerifier.sol";
 /// @notice Heavily assembly-optimized zero-ECDSA post-quantum EVM multisig wallet using
 ///         NIST FIPS 205 SLH-DSA-SHA2-128s for authentication and access control.
 /// @dev 100% ABI-, event-, error-, digest-, and invariant-identical to `PQMultisigWalletPOC`.
-///
-///      Low-level optimizations:
-///      1. Single-slot packed configuration (`_config`): packs `signerEpoch`, `threshold`,
-///         `pauseThreshold`, `signerCount`, `paused`, `executionDelay`, `activeSlotMask`, and
-///         `reentrancyLock` into ONE 256-bit storage slot (1 SLOAD/SSTORE per tx).
-///      2. Single-slot packed nonces (`_nonces`): packs `nextProposalId`, `directNonce`, and
-///         `pauseNonce` into ONE storage slot.
-///      3. Single-SSTORE proposal mutation layout: `approve`, `executeProposal`, and
-///         `cancelProposal` each mutate only ONE packed storage word (`ProposalPacked.stateWord`).
-///      4. Zero-allocation assembly SHA-256 domain hashing directly in fixed scratch memory.
-///      5. Single reused ABI buffer for external `VERIFIER.verifyDigest32` `staticcall`s:
-///         writes the ABI header ONCE per multi-signature loop and streams 7,856-byte signatures
-///         directly from calldata via `calldatacopy` with zero quadratic memory expansion.
-///      6. O(log 64) binary bit-search for free signer slot allocation.
-///      7. Returnbomb-safe assembly external `call` with EIP-150 63/64 `minGas` guard and
-///         1,024-byte capped revert bubbling.
+///      Hardened after independent 4-agent adversarial red-team audit:
+///      - Content-addressed deterministic `bytes32 proposalId` (`salt`) + idempotent `propose`
+///        eliminates single-signer `nextProposalId` front-running DoS on timelocked vaults.
+///      - Staged `approveCancel` / `approveCancelBatch` scales proposal cancellation up to 64-of-64.
+///      - Explicit `quorumReached` bit eliminates `readyAt == 0` genesis-timestamp edge cases.
+///      - Post-`calldatacopy`, overflow-free EIP-150 `minGas` guard prevents relayer gas starvation.
+///      - Strict Solidity `"memory-safe"` compliance in `hashAction` (no `0x40` rewind).
+///      - Full `Action` emitted in `ProposalCreated` / `DirectExecuted` for watchtower integrity.
 contract PQMultisigWalletOptimized is IPQMultisigWallet {
     // =========================================================================
     // Constants & Cryptographic Domain Separation
@@ -35,6 +27,8 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     uint256 internal constant MAX_REVERT_BYTES = 1024;
     uint256 internal constant SLH_SIG_BYTES = 7856;
     uint256 internal constant ERC1271_PROOF_STRIDE = 7888; // 32 + 7856
+    uint256 internal constant CALL_OVERHEAD_ZERO_VALUE = 3_100;
+    uint256 internal constant CALL_OVERHEAD_WITH_VALUE = 37_100;
 
     bytes4 internal constant EIP1271_MAGICVALUE = 0x1626ba7e;
     bytes4 internal constant EIP1271_INVALID = 0xffffffff;
@@ -62,12 +56,14 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         0x7231e203ab2cec3850c475349b59282eeae2bad494db205edbeca5c9c222e3bc;
     bytes32 public constant TYPEHASH_ACTION =
         0x642bcde8682258fb50c77cfb781600b20a33180d75c7a79d3827b4e83cfd2de3;
+    bytes32 public constant TYPEHASH_PROPOSAL_ID =
+        0xb12af1c76b05d5857fa7618efb49b55b3966804075ff6dd4e9b901d66c373ebd;
     bytes32 public constant TYPEHASH_PROPOSAL =
-        0xd2a61d74d333172e16a87856125a3af24c5f277ac6f7614e59da44f7a7800cf4;
+        0xeebe56b672debafb95a669ac92c8d2f06b264427103dc85b154971fc0d3d6003;
     bytes32 public constant TYPEHASH_DIRECT =
         0x8067a3a27e8ee4b9efb5978bff5a40e1287803a3c6cd42cc798615670e3eb811;
     bytes32 public constant TYPEHASH_CANCEL =
-        0x0265db3bd2165aab3eb52f24ccccd3d7a850c7c9ada0ef55c28ac02c4e47798b;
+        0x211cca581d1b8f6637449d9533d74703fe759962eb891c2a8b724b69e06fb47d;
     bytes32 public constant TYPEHASH_PAUSE =
         0xb3b9368c899cb211b4a51d405f42816e3e72153cc40baf33da6597a728a78ce3;
     bytes32 public constant TYPEHASH_ERC1271 =
@@ -86,10 +82,19 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     uint256 internal constant MASK_64 = 0xffffffffffffffff;
     uint256 internal constant MASK_8 = 0xff;
 
-    // Bit shifts for packed `_nonces` slot (192 bits total)
-    uint256 internal constant SHIFT_NEXT_PROPOSAL = 0;  // 64 bits
-    uint256 internal constant SHIFT_DIRECT_NONCE = 64;  // 64 bits
-    uint256 internal constant SHIFT_PAUSE_NONCE = 128;  // 64 bits
+    // Bit shifts for packed `_nonces` slot (128 bits total)
+    uint256 internal constant SHIFT_DIRECT_NONCE = 0;   // 64 bits
+    uint256 internal constant SHIFT_PAUSE_NONCE = 64;   // 64 bits
+
+    // Bit shifts for ProposalPacked.stateWord (168 bits total):
+    //   approvalMask(64) | readyAt(64) << 64 | approvalCount(8) << 128 |
+    //   quorumReached(8) << 136 | executed(8) << 144 | canceled(8) << 152 | cancelCount(8) << 160
+    uint256 internal constant PSHIFT_READY_AT = 64;
+    uint256 internal constant PSHIFT_APPROVAL_COUNT = 128;
+    uint256 internal constant PSHIFT_QUORUM_REACHED = 136;
+    uint256 internal constant PSHIFT_EXECUTED = 144;
+    uint256 internal constant PSHIFT_CANCELED = 152;
+    uint256 internal constant PSHIFT_CANCEL_COUNT = 160;
 
     // =========================================================================
     // Immutable Root of Trust
@@ -104,7 +109,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     /// @dev Single-slot packed wallet configuration + reentrancy lock.
     uint256 private _config;
 
-    /// @dev Single-slot packed nonces (nextProposalId | directNonce | pauseNonce).
+    /// @dev Single-slot packed nonces (directNonce | pauseNonce).
     uint256 private _nonces;
 
     /// @dev Active slot [0..63] => 32-byte SLH-DSA public key.
@@ -113,17 +118,19 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     /// @dev SLH-DSA pubkey => slot + 1 (0 means inactive).
     mapping(bytes32 => uint8) private _pubKeyToSlotPlusOne;
 
-    /// @dev Packed 3-word proposal layout where all post-creation mutations touch ONLY `stateWord`.
+    /// @dev Packed proposal storage: normal approvals mutate ONLY `stateWord` (1 SSTORE);
+    ///      `cancelMask` is a cold/untouched slot unless staged cancellation is used.
     struct ProposalPacked {
         bytes32 actionHash;
         uint256 metaWord;   // epoch(64) | deadline(64) << 64 (immutable once created)
-        uint256 stateWord;  // approvalMask(64) | readyAt(64) << 64 | approvalCount(8) << 128 | executed(8) << 136 | canceled(8) << 144
+        uint256 stateWord;  // approvalMask | readyAt | approvalCount | quorumReached | executed | canceled | cancelCount
+        uint64 cancelMask;  // bitmask over active signer slots [0..63] for staged cancel approvals
     }
 
-    mapping(uint64 => ProposalPacked) private _proposals;
+    mapping(bytes32 => ProposalPacked) private _proposals;
 
     // =========================================================================
-    // Reentrancy Lock (Shares Warm `_config` Slot!)
+    // Reentrancy Lock (Shares Warm `_config` Slot)
     // =========================================================================
 
     modifier nonReentrant() {
@@ -131,7 +138,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         if (((cfg >> SHIFT_LOCK) & MASK_8) != 1) revert ReentrancyDetected();
         _config = (cfg & ~(MASK_8 << SHIFT_LOCK)) | (uint256(2) << SHIFT_LOCK);
         _;
-        // Re-read `_config` so any governance mutation during execution is preserved!
+        // Re-read `_config` so any governance mutation during execution is preserved
         uint256 postCfg = _config;
         _config = (postCfg & ~(MASK_8 << SHIFT_LOCK)) | (uint256(1) << SHIFT_LOCK);
     }
@@ -165,7 +172,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             if (_pubKeyToSlotPlusOne[pk] != 0) revert DuplicateSigner();
             _slotToPubKey[i] = pk;
             _pubKeyToSlotPlusOne[pk] = uint8(i + 1);
-            mask |= uint64(1) << i;
+            mask |= uint64(1) << uint64(i);
             unchecked {
                 ++i;
             }
@@ -177,7 +184,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             | (uint256(count) << SHIFT_SIGNER_COUNT)
             | (uint256(executionDelay_) << SHIFT_DELAY)
             | (uint256(mask) << SHIFT_SLOT_MASK)
-            | (uint256(1) << SHIFT_LOCK); // unlocked
+            | (uint256(1) << SHIFT_LOCK);
     }
 
     // =========================================================================
@@ -243,10 +250,6 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         return uint64(_config >> SHIFT_DELAY);
     }
 
-    function nextProposalId() external view override returns (uint64) {
-        return uint64(_nonces);
-    }
-
     function directNonce() external view override returns (uint64) {
         return uint64(_nonces >> SHIFT_DIRECT_NONCE);
     }
@@ -287,7 +290,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         }
     }
 
-    function getProposal(uint64 proposalId) external view override returns (ProposalView memory v) {
+    function getProposal(bytes32 proposalId) external view override returns (ProposalView memory v) {
         ProposalPacked storage p = _proposals[proposalId];
         uint256 meta = p.metaWord;
         uint256 st = p.stateWord;
@@ -295,25 +298,39 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         v.epoch = uint64(meta);
         v.deadline = uint64(meta >> 64);
         v.approvalMask = uint64(st);
-        v.readyAt = uint64(st >> 64);
-        v.approvalCount = uint8(st >> 128);
-        v.executed = ((st >> 136) & MASK_8) != 0;
-        v.canceled = ((st >> 144) & MASK_8) != 0;
+        v.cancelMask = p.cancelMask;
+        v.readyAt = uint64(st >> PSHIFT_READY_AT);
+        v.approvalCount = uint8(st >> PSHIFT_APPROVAL_COUNT);
+        v.cancelCount = uint8(st >> PSHIFT_CANCEL_COUNT);
+        v.quorumReached = ((st >> PSHIFT_QUORUM_REACHED) & MASK_8) != 0;
+        v.executed = ((st >> PSHIFT_EXECUTED) & MASK_8) != 0;
+        v.canceled = ((st >> PSHIFT_CANCELED) & MASK_8) != 0;
     }
 
-    function hasApproved(uint64 proposalId, bytes32 pubKey) external view override returns (bool) {
+    function hasApproved(bytes32 proposalId, bytes32 pubKey) external view override returns (bool) {
         uint8 sp1 = _pubKeyToSlotPlusOne[pubKey];
         if (sp1 == 0) return false;
         ProposalPacked storage p = _proposals[proposalId];
         uint64 pEpoch = uint64(p.metaWord);
         if (pEpoch == 0 || pEpoch != uint64(_config)) return false;
         unchecked {
-            return (uint64(p.stateWord) & (uint64(1) << (sp1 - 1))) != 0;
+            return (uint64(p.stateWord) & (uint64(1) << uint64(sp1 - 1))) != 0;
+        }
+    }
+
+    function hasApprovedCancel(bytes32 proposalId, bytes32 pubKey) external view override returns (bool) {
+        uint8 sp1 = _pubKeyToSlotPlusOne[pubKey];
+        if (sp1 == 0) return false;
+        ProposalPacked storage p = _proposals[proposalId];
+        uint64 pEpoch = uint64(p.metaWord);
+        if (pEpoch == 0 || pEpoch != uint64(_config)) return false;
+        unchecked {
+            return (p.cancelMask & (uint64(1) << uint64(sp1 - 1))) != 0;
         }
     }
 
     // =========================================================================
-    // Assembly SHA-256 Domain Hashing (Zero `abi.encode` Allocations!)
+    // Assembly SHA-256 Domain Hashing (Strict `"memory-safe"` Compliance)
     // =========================================================================
 
     function domainSeparator() public view override returns (bytes32 sep) {
@@ -339,16 +356,10 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
 
         bytes32 callsHash;
         if (len == 0) {
-            // sha256("") = 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
             callsHash = 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855;
         } else {
-            uint256 basePtr;
-            uint256 scratch;
-            assembly ("memory-safe") {
-                basePtr := mload(0x40)
-                scratch := add(basePtr, shl(5, len))
-                mstore(0x40, scratch)
-            }
+            // Allocate `callHashes` via standard Solidity memory (strict FMP monotonicity)
+            bytes32[] memory callHashes = new bytes32[](len);
             for (uint256 i = 0; i < len;) {
                 CallSpec calldata c = action.calls[i];
                 address target = c.target;
@@ -356,28 +367,27 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
                 uint256 minGas = c.minGas;
                 bytes calldata data = c.data;
                 assembly ("memory-safe") {
-                    // 1. dataHash = sha256(c.data)
+                    let scratch := mload(0x40)
                     calldatacopy(scratch, data.offset, data.length)
                     if iszero(staticcall(gas(), 2, scratch, data.length, 0x00, 32)) { revert(0, 0) }
                     let dataHash := mload(0x00)
 
-                    // 2. callHash_i = sha256(TYPEHASH_CALL || target || value || minGas || dataHash)
                     mstore(scratch, typehashCall)
                     mstore(add(scratch, 32), target)
                     mstore(add(scratch, 64), value)
                     mstore(add(scratch, 96), minGas)
                     mstore(add(scratch, 128), dataHash)
-                    if iszero(staticcall(gas(), 2, scratch, 160, add(basePtr, shl(5, i)), 32)) { revert(0, 0) }
+                    if iszero(staticcall(gas(), 2, scratch, 160, add(add(callHashes, 32), shl(5, i)), 32)) {
+                        revert(0, 0)
+                    }
                 }
                 unchecked {
                     ++i;
                 }
             }
             assembly ("memory-safe") {
-                if iszero(staticcall(gas(), 2, basePtr, shl(5, len), 0x00, 32)) { revert(0, 0) }
+                if iszero(staticcall(gas(), 2, add(callHashes, 32), shl(5, len), 0x00, 32)) { revert(0, 0) }
                 callsHash := mload(0x00)
-                // Restore free memory pointer cleanly
-                mstore(0x40, basePtr)
             }
         }
 
@@ -395,7 +405,28 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         }
     }
 
-    function proposalDigest(uint64 epoch, uint64 proposalId, bytes32 actionHash, uint64 deadline)
+    function computeProposalId(uint64 epoch, bytes32 actionHash, uint64 deadline, bytes32 salt)
+        public
+        view
+        override
+        returns (bytes32 pid)
+    {
+        bytes32 sep = domainSeparator();
+        bytes32 th = TYPEHASH_PROPOSAL_ID;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, th)
+            mstore(add(ptr, 32), sep)
+            mstore(add(ptr, 64), epoch)
+            mstore(add(ptr, 96), actionHash)
+            mstore(add(ptr, 128), deadline)
+            mstore(add(ptr, 160), salt)
+            if iszero(staticcall(gas(), 2, ptr, 192, 0x00, 32)) { revert(0, 0) }
+            pid := mload(0x00)
+        }
+    }
+
+    function proposalDigest(uint64 epoch, bytes32 proposalId, bytes32 actionHash, uint64 deadline)
         public
         view
         override
@@ -437,7 +468,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         }
     }
 
-    function cancelDigest(uint64 epoch, uint64 proposalId, uint64 deadline) public view override returns (bytes32 d) {
+    function cancelDigest(uint64 epoch, bytes32 proposalId) public view override returns (bytes32 d) {
         bytes32 sep = domainSeparator();
         bytes32 th = TYPEHASH_CANCEL;
         assembly ("memory-safe") {
@@ -446,8 +477,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             mstore(add(ptr, 32), sep)
             mstore(add(ptr, 64), epoch)
             mstore(add(ptr, 96), proposalId)
-            mstore(add(ptr, 128), deadline)
-            if iszero(staticcall(gas(), 2, ptr, 160, 0x00, 32)) { revert(0, 0) }
+            if iszero(staticcall(gas(), 2, ptr, 128, 0x00, 32)) { revert(0, 0) }
             d := mload(0x00)
         }
     }
@@ -482,27 +512,39 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     }
 
     // =========================================================================
-    // Staged Multisig Flow (Propose -> Approve -> Execute / Cancel)
+    // Staged Multisig Flow (Content-Addressed, Front-Run-Immune, Staged Cancel)
     // =========================================================================
 
-    function propose(
-        uint64 expectedProposalId,
-        Action calldata action,
-        uint64 deadline,
-        SignerProof calldata proposerProof
-    ) external override nonReentrant returns (uint64 proposalId) {
+    function propose(bytes32 salt, Action calldata action, uint64 deadline, SignerProof calldata proposerProof)
+        external
+        override
+        nonReentrant
+        returns (bytes32 proposalId)
+    {
         if (deadline == 0) revert ZeroDeadline();
         if (block.timestamp > deadline) revert DeadlineExpired();
-
-        uint256 nonces = _nonces;
-        proposalId = uint64(nonces);
-        if (expectedProposalId != proposalId) revert UnexpectedProposalId();
 
         _validateAction(action);
         bytes32 actionHash = hashAction(action);
 
         uint256 cfg = _config;
         uint64 epoch = uint64(cfg);
+        proposalId = computeProposalId(epoch, actionHash, deadline, salt);
+        ProposalPacked storage p = _proposals[proposalId];
+
+        uint256 existingMeta = p.metaWord;
+        if (uint64(existingMeta) != 0) {
+            uint256 st = p.stateWord;
+            if (((st >> PSHIFT_EXECUTED) & MASK_8) != 0) revert ProposalAlreadyExecuted();
+            if (((st >> PSHIFT_CANCELED) & MASK_8) != 0) revert ProposalAlreadyCanceled();
+            if (uint64(existingMeta) != epoch) revert StaleEpoch();
+            if (p.actionHash != actionHash) revert ActionHashMismatch();
+
+            bytes32 existingDigest = proposalDigest(epoch, proposalId, actionHash, deadline);
+            _recordSingleApproval(proposalId, p, st, epoch, existingDigest, cfg, proposerProof);
+            return proposalId;
+        }
+
         uint8 sp1 = _pubKeyToSlotPlusOne[proposerProof.pubKey];
         if (sp1 == 0) revert SignerNotActive();
 
@@ -512,102 +554,56 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             revert InvalidSignature();
         }
 
-        // Increment nextProposalId in packed `_nonces`
-        unchecked {
-            _nonces = (nonces & ~MASK_64) | uint256(proposalId + 1);
-        }
-
         uint64 bit;
         unchecked {
-            bit = uint64(1) << (sp1 - 1);
+            bit = uint64(1) << uint64(sp1 - 1);
         }
         uint8 thresh = uint8(cfg >> SHIFT_THRESHOLD);
         uint64 delay = uint64(cfg >> SHIFT_DELAY);
-        uint64 readyAt = thresh == 1 ? uint64(block.timestamp) + delay : 0;
+        uint256 reached = thresh == 1 ? 1 : 0;
+        uint64 readyAt = 0;
+        if (reached != 0) {
+            uint256 ready = block.timestamp + delay;
+            if (ready > type(uint64).max) revert DeadlineExpired();
+            readyAt = uint64(ready);
+        }
 
-        ProposalPacked storage p = _proposals[proposalId];
         p.actionHash = actionHash;
         p.metaWord = uint256(epoch) | (uint256(deadline) << 64);
-        p.stateWord = uint256(bit) | (uint256(readyAt) << 64) | (uint256(1) << 128);
+        p.stateWord = uint256(bit)
+            | (uint256(readyAt) << PSHIFT_READY_AT)
+            | (uint256(1) << PSHIFT_APPROVAL_COUNT)
+            | (reached << PSHIFT_QUORUM_REACHED);
 
-        emit ProposalCreated(proposalId, epoch, actionHash, action.kind, deadline, proposerProof.pubKey);
+        emit ProposalCreated(proposalId, epoch, actionHash, deadline, proposerProof.pubKey, action);
         emit ProposalApproved(proposalId, epoch, proposerProof.pubKey, 1, readyAt);
     }
 
-    function approve(uint64 proposalId, SignerProof calldata proof) external override nonReentrant {
+    function approve(bytes32 proposalId, SignerProof calldata proof) external override nonReentrant {
         uint256 cfg = _config;
-        uint64 curEpoch = uint64(cfg);
-
-        ProposalPacked storage p = _proposals[proposalId];
-        uint256 meta = p.metaWord;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
         uint64 pEpoch = uint64(meta);
-        if (pEpoch == 0) revert ProposalNotFound();
-
-        uint256 st = p.stateWord;
-        if (((st >> 136) & MASK_8) != 0) revert ProposalAlreadyExecuted();
-        if (((st >> 144) & MASK_8) != 0) revert ProposalAlreadyCanceled();
-        if (pEpoch != curEpoch) revert StaleEpoch();
-
-        uint64 deadline = uint64(meta >> 64);
-        if (block.timestamp > deadline) revert DeadlineExpired();
-
-        uint8 sp1 = _pubKeyToSlotPlusOne[proof.pubKey];
-        if (sp1 == 0) revert SignerNotActive();
-
-        uint64 mask = uint64(st);
-        uint64 bit;
-        unchecked {
-            bit = uint64(1) << (sp1 - 1);
-        }
-        if ((mask & bit) != 0) revert AlreadyApproved();
-
-        bytes32 digest = proposalDigest(pEpoch, proposalId, p.actionHash, deadline);
-        if (!_verifySingleSig(proof.pubKey, digest, CTX_PROPOSAL_WORD, CTX_PROPOSAL_LEN, proof.signature)) {
-            revert InvalidSignature();
-        }
-
-        uint8 newCount;
-        unchecked {
-            newCount = uint8(st >> 128) + 1;
-        }
-        uint64 readyAt = uint64(st >> 64);
-        if (readyAt == 0 && newCount >= uint8(cfg >> SHIFT_THRESHOLD)) {
-            readyAt = uint64(block.timestamp) + uint64(cfg >> SHIFT_DELAY);
-        }
-
-        // Single SSTORE mutation for approvalMask, readyAt, and approvalCount!
-        p.stateWord = uint256(mask | bit) | (uint256(readyAt) << 64) | (uint256(newCount) << 128);
-        emit ProposalApproved(proposalId, pEpoch, proof.pubKey, newCount, readyAt);
+        bytes32 digest = proposalDigest(pEpoch, proposalId, p.actionHash, uint64(meta >> 64));
+        _recordSingleApproval(proposalId, p, st, pEpoch, digest, cfg, proof);
     }
 
-    function approveBatch(uint64 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+    function approveBatch(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
         uint256 len = proofs.length;
         if (len == 0) revert InvalidProofCount();
 
         uint256 cfg = _config;
-        uint64 curEpoch = uint64(cfg);
-
-        ProposalPacked storage p = _proposals[proposalId];
-        uint256 meta = p.metaWord;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
         uint64 pEpoch = uint64(meta);
-        if (pEpoch == 0) revert ProposalNotFound();
+        bytes32 digest = proposalDigest(pEpoch, proposalId, p.actionHash, uint64(meta >> 64));
 
-        uint256 st = p.stateWord;
-        if (((st >> 136) & MASK_8) != 0) revert ProposalAlreadyExecuted();
-        if (((st >> 144) & MASK_8) != 0) revert ProposalAlreadyCanceled();
-        if (pEpoch != curEpoch) revert StaleEpoch();
-
-        uint64 deadline = uint64(meta >> 64);
-        if (block.timestamp > deadline) revert DeadlineExpired();
-
-        bytes32 digest = proposalDigest(pEpoch, proposalId, p.actionHash, deadline);
         uint64 mask = uint64(st);
-        uint64 readyAt = uint64(st >> 64);
-        uint8 count = uint8(st >> 128);
+        uint64 readyAt = uint64(st >> PSHIFT_READY_AT);
+        uint8 count = uint8(st >> PSHIFT_APPROVAL_COUNT);
+        uint256 reached = (st >> PSHIFT_QUORUM_REACHED) & MASK_8;
+        uint256 cancelCount = (st >> PSHIFT_CANCEL_COUNT) & MASK_8;
         uint8 thresh = uint8(cfg >> SHIFT_THRESHOLD);
         uint64 delay = uint64(cfg >> SHIFT_DELAY);
 
-        // Prepare single reusable ABI call buffer for all verifier calls in this batch!
         uint256 callBuf = _initVerifierCallBuf(digest, CTX_PROPOSAL_WORD, CTX_PROPOSAL_LEN);
 
         for (uint256 i = 0; i < len;) {
@@ -617,7 +613,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
 
             uint64 bit;
             unchecked {
-                bit = uint64(1) << (sp1 - 1);
+                bit = uint64(1) << uint64(sp1 - 1);
             }
             if ((mask & bit) != 0) revert AlreadyApproved();
 
@@ -629,8 +625,11 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             unchecked {
                 ++count;
             }
-            if (readyAt == 0 && count >= thresh) {
-                readyAt = uint64(block.timestamp) + delay;
+            if (reached == 0 && count >= thresh) {
+                uint256 ready = block.timestamp + delay;
+                if (ready > type(uint64).max) revert DeadlineExpired();
+                reached = 1;
+                readyAt = uint64(ready);
             }
 
             emit ProposalApproved(proposalId, pEpoch, pk, count, readyAt);
@@ -639,60 +638,134 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
             }
         }
 
-        // Single SSTORE for the entire batch!
-        p.stateWord = uint256(mask) | (uint256(readyAt) << 64) | (uint256(count) << 128);
+        // Single SSTORE preserving cancelCount (executed=0, canceled=0 guaranteed by _loadActiveProposal)
+        p.stateWord = uint256(mask)
+            | (uint256(readyAt) << PSHIFT_READY_AT)
+            | (uint256(count) << PSHIFT_APPROVAL_COUNT)
+            | (reached << PSHIFT_QUORUM_REACHED)
+            | (cancelCount << PSHIFT_CANCEL_COUNT);
     }
 
-    function executeProposal(uint64 proposalId, Action calldata action) external override nonReentrant {
+    function executeProposal(bytes32 proposalId, Action calldata action) external override nonReentrant {
         uint256 cfg = _config;
-        ProposalPacked storage p = _proposals[proposalId];
-        uint256 meta = p.metaWord;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
         uint64 pEpoch = uint64(meta);
-        if (pEpoch == 0) revert ProposalNotFound();
 
-        uint256 st = p.stateWord;
-        if (((st >> 136) & MASK_8) != 0) revert ProposalAlreadyExecuted();
-        if (((st >> 144) & MASK_8) != 0) revert ProposalAlreadyCanceled();
-        if (pEpoch != uint64(cfg)) revert StaleEpoch();
-        if (block.timestamp > uint64(meta >> 64)) revert DeadlineExpired();
-        if (uint8(st >> 128) < uint8(cfg >> SHIFT_THRESHOLD)) revert InsufficientApprovals();
-        uint64 readyAt = uint64(st >> 64);
-        if (readyAt == 0 || block.timestamp < readyAt) revert TimelockNotElapsed();
+        if (((st >> PSHIFT_QUORUM_REACHED) & MASK_8) == 0 || uint8(st >> PSHIFT_APPROVAL_COUNT) < uint8(cfg >> SHIFT_THRESHOLD)) {
+            revert InsufficientApprovals();
+        }
+        if (block.timestamp < uint64(st >> PSHIFT_READY_AT)) revert TimelockNotElapsed();
 
         _validateAction(action);
         bytes32 actionHash = hashAction(action);
         if (actionHash != p.actionHash) revert ActionHashMismatch();
 
         // CEI: mark executed (single SSTORE) BEFORE external call
-        p.stateWord = st | (uint256(1) << 136);
+        p.stateWord = st | (uint256(1) << PSHIFT_EXECUTED);
 
         _dispatchAction(action, cfg);
         emit ProposalExecuted(proposalId, pEpoch, actionHash);
     }
 
-    function cancelProposal(uint64 proposalId, uint64 deadline, SignerProof[] calldata proofs)
-        external
-        override
-        nonReentrant
-    {
-        if (deadline == 0) revert ZeroDeadline();
-        if (block.timestamp > deadline) revert DeadlineExpired();
+    function approveCancel(bytes32 proposalId, SignerProof calldata proof) external override nonReentrant {
+        uint256 cfg = _config;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
+        uint64 pEpoch = uint64(meta);
+        bytes32 digest = cancelDigest(pEpoch, proposalId);
+
+        uint8 sp1 = _pubKeyToSlotPlusOne[proof.pubKey];
+        if (sp1 == 0) revert SignerNotActive();
+
+        uint64 cMask = p.cancelMask;
+        uint64 bit;
+        unchecked {
+            bit = uint64(1) << uint64(sp1 - 1);
+        }
+        if ((cMask & bit) != 0) revert AlreadyApprovedCancel();
+
+        if (!_verifySingleSig(proof.pubKey, digest, CTX_CANCEL_WORD, CTX_CANCEL_LEN, proof.signature)) {
+            revert InvalidSignature();
+        }
+
+        uint8 newCount;
+        unchecked {
+            newCount = uint8(st >> PSHIFT_CANCEL_COUNT) + 1;
+        }
+        p.cancelMask = cMask | bit;
+
+        uint256 nextSt = (st & ~(MASK_8 << PSHIFT_CANCEL_COUNT)) | (uint256(newCount) << PSHIFT_CANCEL_COUNT);
+        emit ProposalCancelApproved(proposalId, pEpoch, proof.pubKey, newCount);
+
+        if (newCount >= uint8(cfg >> SHIFT_THRESHOLD)) {
+            nextSt |= uint256(1) << PSHIFT_CANCELED;
+            emit ProposalCanceled(proposalId, pEpoch);
+        }
+        p.stateWord = nextSt;
+    }
+
+    function approveCancelBatch(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+        uint256 len = proofs.length;
+        if (len == 0) revert InvalidProofCount();
 
         uint256 cfg = _config;
-        ProposalPacked storage p = _proposals[proposalId];
-        uint256 meta = p.metaWord;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
         uint64 pEpoch = uint64(meta);
-        if (pEpoch == 0) revert ProposalNotFound();
+        bytes32 digest = cancelDigest(pEpoch, proposalId);
 
-        uint256 st = p.stateWord;
-        if (((st >> 136) & MASK_8) != 0) revert ProposalAlreadyExecuted();
-        if (((st >> 144) & MASK_8) != 0) revert ProposalAlreadyCanceled();
-        if (pEpoch != uint64(cfg)) revert StaleEpoch();
+        uint64 cMask = p.cancelMask;
+        uint8 cCount = uint8(st >> PSHIFT_CANCEL_COUNT);
+        uint8 thresh = uint8(cfg >> SHIFT_THRESHOLD);
+        bool didCancel = false;
 
-        bytes32 digest = cancelDigest(pEpoch, proposalId, deadline);
+        uint256 callBuf = _initVerifierCallBuf(digest, CTX_CANCEL_WORD, CTX_CANCEL_LEN);
+
+        for (uint256 i = 0; i < len;) {
+            if (didCancel) revert ProposalAlreadyCanceled();
+            bytes32 pk = proofs[i].pubKey;
+            uint8 sp1 = _pubKeyToSlotPlusOne[pk];
+            if (sp1 == 0) revert SignerNotActive();
+
+            uint64 bit;
+            unchecked {
+                bit = uint64(1) << uint64(sp1 - 1);
+            }
+            if ((cMask & bit) != 0) revert AlreadyApprovedCancel();
+
+            if (!_callVerifierWithBuf(callBuf, pk, proofs[i].signature)) {
+                revert InvalidSignature();
+            }
+
+            cMask |= bit;
+            unchecked {
+                ++cCount;
+            }
+            emit ProposalCancelApproved(proposalId, pEpoch, pk, cCount);
+            if (cCount >= thresh) {
+                didCancel = true;
+                emit ProposalCanceled(proposalId, pEpoch);
+            }
+            unchecked {
+                ++i;
+            }
+        }
+
+        p.cancelMask = cMask;
+        uint256 nextSt = (st & ~(MASK_8 << PSHIFT_CANCEL_COUNT)) | (uint256(cCount) << PSHIFT_CANCEL_COUNT);
+        if (didCancel) {
+            nextSt |= uint256(1) << PSHIFT_CANCELED;
+        }
+        p.stateWord = nextSt;
+    }
+
+    function cancelProposal(bytes32 proposalId, SignerProof[] calldata proofs) external override nonReentrant {
+        uint256 cfg = _config;
+        (ProposalPacked storage p, uint256 meta, uint256 st) = _loadActiveProposal(proposalId, uint64(cfg));
+        uint64 pEpoch = uint64(meta);
+
+        bytes32 digest = cancelDigest(pEpoch, proposalId);
         _verifyThresholdProofs(digest, CTX_CANCEL_WORD, CTX_CANCEL_LEN, uint8(cfg >> SHIFT_THRESHOLD), proofs);
 
-        p.stateWord = st | (uint256(1) << 144);
+        p.stateWord = st | (uint256(1) << PSHIFT_CANCELED);
         emit ProposalCanceled(proposalId, pEpoch);
     }
 
@@ -719,13 +792,12 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         bytes32 digest = directDigest(epoch, nonce, actionHash, deadline);
         _verifyThresholdProofs(digest, CTX_DIRECT_WORD, CTX_DIRECT_LEN, uint8(cfg >> SHIFT_THRESHOLD), proofs);
 
-        // CEI: consume directNonce BEFORE external call
-        unchecked {
-            _nonces = (nonces & ~(MASK_64 << SHIFT_DIRECT_NONCE)) | (uint256(nonce + 1) << SHIFT_DIRECT_NONCE);
-        }
+        // Checked uint64 increment for 100% POC parity; consume BEFORE external call (CEI)
+        uint64 nextNonce = nonce + 1;
+        _nonces = (nonces & ~(MASK_64 << SHIFT_DIRECT_NONCE)) | (uint256(nextNonce) << SHIFT_DIRECT_NONCE);
 
         _dispatchAction(action, cfg);
-        emit DirectExecuted(nonce, epoch, actionHash);
+        emit DirectExecuted(nonce, epoch, actionHash, action);
     }
 
     function emergencyPause(uint64 deadline, SignerProof[] calldata proofs) external override nonReentrant {
@@ -740,9 +812,8 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         bytes32 digest = pauseDigest(epoch, nonce, deadline);
         _verifyThresholdProofs(digest, CTX_PAUSE_WORD, CTX_PAUSE_LEN, uint8(cfg >> SHIFT_PAUSE_THRESH), proofs);
 
-        unchecked {
-            _nonces = (nonces & ~(MASK_64 << SHIFT_PAUSE_NONCE)) | (uint256(nonce + 1) << SHIFT_PAUSE_NONCE);
-        }
+        uint64 nextNonce = nonce + 1;
+        _nonces = (nonces & ~(MASK_64 << SHIFT_PAUSE_NONCE)) | (uint256(nextNonce) << SHIFT_PAUSE_NONCE);
         _config = cfg | (uint256(1) << SHIFT_PAUSED);
 
         emit EmergencyPaused(nonce, epoch);
@@ -780,7 +851,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
 
             uint64 bit;
             unchecked {
-                bit = uint64(1) << (sp1 - 1);
+                bit = uint64(1) << uint64(sp1 - 1);
             }
             if ((seenMask & bit) != 0) return EIP1271_INVALID;
             seenMask |= bit;
@@ -796,11 +867,72 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     }
 
     // =========================================================================
-    // Zero-Allocation Assembly Verifier Call Engine
+    // Internal Proposal Helpers & Zero-Allocation Verifier Call Engine
     // =========================================================================
 
-    /// @dev Initializes ONE reusable 8,100-byte ABI call buffer for `VERIFIER.verifyDigest32`
-    ///      at the free memory pointer (without expanding memory repeatedly across a loop).
+    function _loadActiveProposal(bytes32 proposalId, uint64 curEpoch)
+        internal
+        view
+        returns (ProposalPacked storage p, uint256 meta, uint256 st)
+    {
+        p = _proposals[proposalId];
+        meta = p.metaWord;
+        uint64 pEpoch = uint64(meta);
+        if (pEpoch == 0) revert ProposalNotFound();
+
+        st = p.stateWord;
+        if (((st >> PSHIFT_EXECUTED) & MASK_8) != 0) revert ProposalAlreadyExecuted();
+        if (((st >> PSHIFT_CANCELED) & MASK_8) != 0) revert ProposalAlreadyCanceled();
+        if (pEpoch != curEpoch) revert StaleEpoch();
+        if (block.timestamp > uint64(meta >> 64)) revert DeadlineExpired();
+    }
+
+    function _recordSingleApproval(
+        bytes32 proposalId,
+        ProposalPacked storage p,
+        uint256 st,
+        uint64 pEpoch,
+        bytes32 digest,
+        uint256 cfg,
+        SignerProof calldata proof
+    ) internal {
+        uint8 sp1 = _pubKeyToSlotPlusOne[proof.pubKey];
+        if (sp1 == 0) revert SignerNotActive();
+
+        uint64 mask = uint64(st);
+        uint64 bit;
+        unchecked {
+            bit = uint64(1) << uint64(sp1 - 1);
+        }
+        if ((mask & bit) != 0) revert AlreadyApproved();
+
+        if (!_verifySingleSig(proof.pubKey, digest, CTX_PROPOSAL_WORD, CTX_PROPOSAL_LEN, proof.signature)) {
+            revert InvalidSignature();
+        }
+
+        uint8 newCount;
+        unchecked {
+            newCount = uint8(st >> PSHIFT_APPROVAL_COUNT) + 1;
+        }
+        uint64 readyAt = uint64(st >> PSHIFT_READY_AT);
+        uint256 reached = (st >> PSHIFT_QUORUM_REACHED) & MASK_8;
+        uint256 cancelCount = (st >> PSHIFT_CANCEL_COUNT) & MASK_8;
+
+        if (reached == 0 && newCount >= uint8(cfg >> SHIFT_THRESHOLD)) {
+            uint256 ready = block.timestamp + uint64(cfg >> SHIFT_DELAY);
+            if (ready > type(uint64).max) revert DeadlineExpired();
+            reached = 1;
+            readyAt = uint64(ready);
+        }
+
+        p.stateWord = uint256(mask | bit)
+            | (uint256(readyAt) << PSHIFT_READY_AT)
+            | (uint256(newCount) << PSHIFT_APPROVAL_COUNT)
+            | (reached << PSHIFT_QUORUM_REACHED)
+            | (cancelCount << PSHIFT_CANCEL_COUNT);
+        emit ProposalApproved(proposalId, pEpoch, proof.pubKey, newCount, readyAt);
+    }
+
     function _initVerifierCallBuf(bytes32 digest, bytes32 ctxWord, uint256 ctxLen)
         internal
         pure
@@ -810,16 +942,13 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         assembly ("memory-safe") {
             buf := mload(0x40)
             mstore(buf, sel)
-            // buf + 0x04 = publicKey (written per signature)
             mstore(add(buf, 0x24), digest)
-            mstore(add(buf, 0x44), 0x80) // offset to ctx
-            mstore(add(buf, 0x64), 0xc0) // offset to signature (ctx is always <= 32 bytes -> 64B slot)
+            mstore(add(buf, 0x44), 0x80)
+            mstore(add(buf, 0x64), 0xc0)
             mstore(add(buf, 0x84), ctxLen)
             mstore(add(buf, 0xa4), ctxWord)
-            mstore(add(buf, 0xc4), 7856) // SLH_SIG_BYTES
-            // Zero the 16-byte ABI right-padding tail after 7856 bytes (7856 = 245*32 + 16)
+            mstore(add(buf, 0xc4), 7856)
             mstore(add(buf, 8084), 0)
-            // Reserve buffer cleanly on free memory pointer so subsequent Solidity code never collides
             mstore(0x40, add(buf, 8128))
         }
     }
@@ -830,9 +959,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         assembly ("memory-safe") {
             mstore(add(buf, 0x04), pk)
             calldatacopy(add(buf, 0xe4), sig.offset, 7856)
-            // Total ABI payload = 0xe4 (228) + 7872 (padded 7856) = 8100 bytes
             let success := staticcall(gas(), verifier, buf, 8100, 0x00, 32)
-            // Never swallow verifier OOG/reverts (prevents gas-starvation false negatives)
             if iszero(success) { revert(0, 0) }
             ok := and(gt(returndatasize(), 31), eq(mload(0x00), 1))
         }
@@ -881,7 +1008,7 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
 
             uint64 bit;
             unchecked {
-                bit = uint64(1) << (sp1 - 1);
+                bit = uint64(1) << uint64(sp1 - 1);
             }
             if ((seenMask & bit) != 0) revert DuplicateSigner();
             seenMask |= bit;
@@ -991,35 +1118,49 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
     }
 
     function _executeExternalCall(uint256 callIndex, CallSpec calldata c) internal {
-        if (c.minGas > 0) {
-            if (gasleft() < c.minGas + (c.minGas / 63) + 256) {
-                revert InsufficientGasForCall();
-            }
-        }
-
         address target = c.target;
         uint256 value = c.value;
+        uint256 minGas = c.minGas;
         bytes calldata data = c.data;
 
+        bool insufficientGas;
         bool success;
         bytes memory revertData;
+        uint256 overhead = value > 0 ? CALL_OVERHEAD_WITH_VALUE : CALL_OVERHEAD_ZERO_VALUE;
+
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, data.offset, data.length)
-            success := call(gas(), target, value, ptr, data.length, 0, 0)
-            if iszero(success) {
-                let rsize := returndatasize()
-                if gt(rsize, 1024) { rsize := 1024 }
-                revertData := ptr
-                mstore(revertData, rsize)
-                returndatacopy(add(revertData, 32), 0, rsize)
-                mstore(0x40, add(add(revertData, 32), and(add(rsize, 31), not(31))))
+
+            if gt(minGas, 0) {
+                let avail := gas()
+                switch gt(avail, overhead)
+                case 0 {
+                    insufficientGas := 1
+                }
+                default {
+                    let rem := sub(avail, overhead)
+                    if lt(sub(rem, shr(6, rem)), minGas) {
+                        insufficientGas := 1
+                    }
+                }
+            }
+
+            if iszero(insufficientGas) {
+                success := call(gas(), target, value, ptr, data.length, 0, 0)
+                if iszero(success) {
+                    let rsize := returndatasize()
+                    if gt(rsize, 1024) { rsize := 1024 }
+                    revertData := ptr
+                    mstore(revertData, rsize)
+                    returndatacopy(add(revertData, 32), 0, rsize)
+                    mstore(0x40, add(add(revertData, 32), and(add(rsize, 31), not(31))))
+                }
             }
         }
 
-        if (!success) {
-            revert ExternalCallFailed(callIndex, revertData);
-        }
+        if (insufficientGas) revert InsufficientGasForCall();
+        if (!success) revert ExternalCallFailed(callIndex, revertData);
     }
 
     function _addSigner(bytes32 newPubKey, uint256 cfg) internal {
@@ -1032,16 +1173,16 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         uint8 freeSlot = _ctz64(~mask);
 
         _slotToPubKey[freeSlot] = newPubKey;
+        uint64 newEpoch = uint64(cfg) + 1;
         unchecked {
             _pubKeyToSlotPlusOne[newPubKey] = freeSlot + 1;
-            uint64 newMask = mask | (uint64(1) << freeSlot);
-            uint64 newEpoch = uint64(cfg) + 1;
+            uint64 newMask = mask | (uint64(1) << uint64(freeSlot));
             uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
             nextCfg = (nextCfg & ~(MASK_8 << SHIFT_SIGNER_COUNT)) | (uint256(count + 1) << SHIFT_SIGNER_COUNT);
             nextCfg = (nextCfg & ~(MASK_64 << SHIFT_SLOT_MASK)) | (uint256(newMask) << SHIFT_SLOT_MASK);
             _config = nextCfg;
-            emit SignerAdded(newPubKey, freeSlot, newEpoch);
         }
+        emit SignerAdded(newPubKey, freeSlot, newEpoch);
     }
 
     function _removeSigner(bytes32 oldPubKey, uint256 cfg) internal {
@@ -1051,19 +1192,20 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         uint8 thresh = uint8(cfg >> SHIFT_THRESHOLD);
         if (count - 1 < thresh) revert InvalidThreshold();
 
+        uint64 newEpoch = uint64(cfg) + 1;
+        uint8 slot;
         unchecked {
-            uint8 slot = sp1 - 1;
+            slot = sp1 - 1;
             delete _slotToPubKey[slot];
             delete _pubKeyToSlotPlusOne[oldPubKey];
 
-            uint64 newMask = uint64(cfg >> SHIFT_SLOT_MASK) & ~(uint64(1) << slot);
-            uint64 newEpoch = uint64(cfg) + 1;
+            uint64 newMask = uint64(cfg >> SHIFT_SLOT_MASK) & ~(uint64(1) << uint64(slot));
             uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
             nextCfg = (nextCfg & ~(MASK_8 << SHIFT_SIGNER_COUNT)) | (uint256(count - 1) << SHIFT_SIGNER_COUNT);
             nextCfg = (nextCfg & ~(MASK_64 << SHIFT_SLOT_MASK)) | (uint256(newMask) << SHIFT_SLOT_MASK);
             _config = nextCfg;
-            emit SignerRemoved(oldPubKey, slot, newEpoch);
         }
+        emit SignerRemoved(oldPubKey, slot, newEpoch);
     }
 
     function _replaceSigner(bytes32 oldPubKey, bytes32 newPubKey, uint256 cfg) internal {
@@ -1072,16 +1214,16 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         if (sp1 == 0) revert SignerNotActive();
         if (_pubKeyToSlotPlusOne[newPubKey] != 0) revert SignerAlreadyActive();
 
+        uint64 newEpoch = uint64(cfg) + 1;
+        uint8 slot;
         unchecked {
-            uint8 slot = sp1 - 1;
+            slot = sp1 - 1;
             delete _pubKeyToSlotPlusOne[oldPubKey];
             _slotToPubKey[slot] = newPubKey;
             _pubKeyToSlotPlusOne[newPubKey] = sp1;
-
-            uint64 newEpoch = uint64(cfg) + 1;
             _config = (cfg & ~MASK_64) | uint256(newEpoch);
-            emit SignerReplaced(oldPubKey, newPubKey, slot, newEpoch);
         }
+        emit SignerReplaced(oldPubKey, newPubKey, slot, newEpoch);
     }
 
     function _setThreshold(uint8 newThreshold, uint256 cfg) internal {
@@ -1091,13 +1233,11 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         if (pThresh > newThreshold) revert InvalidPauseThreshold();
 
         uint8 oldThreshold = uint8(cfg >> SHIFT_THRESHOLD);
-        unchecked {
-            uint64 newEpoch = uint64(cfg) + 1;
-            uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
-            nextCfg = (nextCfg & ~(MASK_8 << SHIFT_THRESHOLD)) | (uint256(newThreshold) << SHIFT_THRESHOLD);
-            _config = nextCfg;
-            emit ThresholdUpdated(oldThreshold, newThreshold, newEpoch);
-        }
+        uint64 newEpoch = uint64(cfg) + 1;
+        uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
+        nextCfg = (nextCfg & ~(MASK_8 << SHIFT_THRESHOLD)) | (uint256(newThreshold) << SHIFT_THRESHOLD);
+        _config = nextCfg;
+        emit ThresholdUpdated(oldThreshold, newThreshold, newEpoch);
     }
 
     function _setPauseThreshold(uint8 newPauseThreshold, uint256 cfg) internal {
@@ -1105,20 +1245,17 @@ contract PQMultisigWalletOptimized is IPQMultisigWallet {
         if (newPauseThreshold == 0 || newPauseThreshold > thresh) revert InvalidPauseThreshold();
 
         uint8 oldPauseThreshold = uint8(cfg >> SHIFT_PAUSE_THRESH);
-        unchecked {
-            uint64 newEpoch = uint64(cfg) + 1;
-            uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
-            nextCfg = (nextCfg & ~(MASK_8 << SHIFT_PAUSE_THRESH)) | (uint256(newPauseThreshold) << SHIFT_PAUSE_THRESH);
-            _config = nextCfg;
-            emit PauseThresholdUpdated(oldPauseThreshold, newPauseThreshold, newEpoch);
-        }
+        uint64 newEpoch = uint64(cfg) + 1;
+        uint256 nextCfg = (cfg & ~MASK_64) | uint256(newEpoch);
+        nextCfg = (nextCfg & ~(MASK_8 << SHIFT_PAUSE_THRESH)) | (uint256(newPauseThreshold) << SHIFT_PAUSE_THRESH);
+        _config = nextCfg;
+        emit PauseThresholdUpdated(oldPauseThreshold, newPauseThreshold, newEpoch);
     }
 
     /// @dev O(log 64) count-trailing-zeros on a non-zero uint64 bitmask.
     function _ctz64(uint64 x) internal pure returns (uint8 r) {
         assembly {
             if iszero(x) { revert(0, 0) }
-            // Isolate lowest set bit: x & -x
             let lsb := and(x, sub(0, x))
             if iszero(and(lsb, 0x00000000ffffffff)) { r := add(r, 32) }
             if iszero(and(lsb, 0x0000ffff0000ffff)) { r := add(r, 16) }

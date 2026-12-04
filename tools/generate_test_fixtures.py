@@ -13,6 +13,7 @@ import json
 import pathlib
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import slhdsa_128s as slh
@@ -20,13 +21,13 @@ import pq_multisig_cli as cli
 
 OUT_FILE = pathlib.Path(__file__).resolve().parent.parent / "test" / "vectors" / "multisig_fixtures.json"
 
-# Fixed deterministic addresses used via vm.etch / vm.deployCodeTo in Foundry tests
 CHAIN_ID = 31337
 WALLET_POC = "0x000000000000000000000000000000000000A111"
 WALLET_OPT = "0x000000000000000000000000000000000000B222"
 TARGET_RECIPIENT = "0x000000000000000000000000000000000000C333"
 TARGET_RECEIVER = "0x000000000000000000000000000000000000D444"
 DEADLINE = 1_800_000_000
+PROPOSAL_SALT = hashlib.sha256(b"PQMultisigTestSalt:proposal-0").digest()
 
 
 def derive_keypair(label: str):
@@ -40,7 +41,8 @@ def sign_det(digest: bytes, ctx: bytes, sk: bytes, salt_tag: str | None = None) 
     else:
         rnd = hashlib.sha256(salt_tag.encode()).digest()[:16]
         sig = slh.slh_sign(digest, ctx, sk, addrnd=rnd, hedged=True)
-    assert slh.slh_verify(digest, sig, ctx, sk[32:64])
+    if not slh.slh_verify(digest, sig, ctx, sk[32:64]):
+        raise RuntimeError("Self-verification failed while generating fixture!")
     return sig
 
 
@@ -49,8 +51,7 @@ def build_wallet_suite(wallet_addr: str, keys):
     sks = [k[0] for k in keys]
     pks = [k[1] for k in keys]
 
-    # 1. Single CALL action: send 1 ETH + call ping(42) on TARGET_RECEIVER
-    # Selector ping(uint256) = 0x773acdef
+    # 1. Single CALL action: send 1 ETH + call ping(42) on TARGET_RECEIVER (selector 0x773acdef)
     ping_calldata = bytes.fromhex("773acdef" + (42).to_bytes(32, "big").hex())
     act_call_hash = cli.hash_action(
         cli.KIND_MAP["CALL"],
@@ -68,26 +69,25 @@ def build_wallet_suite(wallet_addr: str, keys):
     )
 
     # 3. Governance actions
-    act_add_signer3_hash = cli.hash_action(cli.KIND_MAP["ADD_SIGNER"], signer_a=pks[3])
     act_remove_signer2_hash = cli.hash_action(cli.KIND_MAP["REMOVE_SIGNER"], signer_a=pks[2])
-    act_replace_s1_s4_hash = cli.hash_action(cli.KIND_MAP["REPLACE_SIGNER"], signer_a=pks[1], signer_b=pks[4])
     act_set_delay_hash = cli.hash_action(cli.KIND_MAP["SET_EXECUTION_DELAY"], param=3600)
     act_unpause_hash = cli.hash_action(cli.KIND_MAP["SET_PAUSED"], param=0)
 
-    # --- Flow A: Staged proposalId=0 (epoch=1) for CALL (signed by signers 0, 1 + alt randomized signer 0) ---
-    d_prop0 = cli.proposal_digest(CHAIN_ID, wallet_addr, 1, 0, act_call_hash, DEADLINE)
+    # --- Flow A: Content-addressed proposalId (epoch=1, salt=PROPOSAL_SALT) for CALL ---
+    prop0_id = cli.compute_proposal_id(CHAIN_ID, wallet_addr, 1, act_call_hash, DEADLINE, PROPOSAL_SALT)
+    d_prop0 = cli.proposal_digest(CHAIN_ID, wallet_addr, 1, prop0_id, act_call_hash, DEADLINE)
     sig_prop0_s0 = sign_det(d_prop0, cli.CTX_PROPOSAL, sks[0])
     sig_prop0_s0_alt = sign_det(d_prop0, cli.CTX_PROPOSAL, sks[0], salt_tag="rerandomized-dup")
     sig_prop0_s1 = sign_det(d_prop0, cli.CTX_PROPOSAL, sks[1])
 
-    # --- Flow B: Atomic executeDirect (epoch=1, directNonce=0) for BATCH_CALL (signers 0, 1) ---
+    # --- Flow B: Atomic executeDirect (epoch=1, directNonce=0) for BATCH_CALL ---
     d_dir0 = cli.direct_digest(CHAIN_ID, wallet_addr, 1, 0, act_batch_hash, DEADLINE)
     sig_dir0_s0 = sign_det(d_dir0, cli.CTX_DIRECT, sks[0])
     sig_dir0_s0_alt = sign_det(d_dir0, cli.CTX_DIRECT, sks[0], salt_tag="rerandomized-direct")
     sig_dir0_s1 = sign_det(d_dir0, cli.CTX_DIRECT, sks[1])
 
-    # --- Flow C: Cancel proposalId=0 (epoch=1) (signers 0, 2) ---
-    d_cancel0 = cli.cancel_digest(CHAIN_ID, wallet_addr, 1, 0, DEADLINE)
+    # --- Flow C: Cancel prop0_id (epoch=1) — works for BOTH staged approveCancel & atomic cancelProposal ---
+    d_cancel0 = cli.cancel_digest(CHAIN_ID, wallet_addr, 1, prop0_id)
     sig_cancel0_s0 = sign_det(d_cancel0, cli.CTX_CANCEL, sks[0])
     sig_cancel0_s2 = sign_det(d_cancel0, cli.CTX_CANCEL, sks[2])
 
@@ -95,45 +95,39 @@ def build_wallet_suite(wallet_addr: str, keys):
     d_pause0 = cli.pause_digest(CHAIN_ID, wallet_addr, 1, 0, DEADLINE)
     sig_pause0_s2 = sign_det(d_pause0, cli.CTX_PAUSE, sks[2])
 
-    # --- Flow E: Unpause via executeDirect while paused (epoch=1, directNonce=0 -> signers 0, 1) ---
-    d_unpause_dir0 = cli.direct_digest(CHAIN_ID, wallet_addr, 1, 0, act_unpause_hash, DEADLINE)
-    sig_unpause_dir0_s0 = sign_det(d_unpause_dir0, cli.CTX_DIRECT, sks[0])
-    sig_unpause_dir0_s1 = sign_det(d_unpause_dir0, cli.CTX_DIRECT, sks[1])
-
-    # --- Flow F: Governance REMOVE_SIGNER(s2) via executeDirect (epoch=1, directNonce=0 -> signers 0, 1) ---
+    # --- Flow E: Governance REMOVE_SIGNER(s2) via executeDirect (epoch=1, directNonce=0) ---
     d_rem_s2_dir0 = cli.direct_digest(CHAIN_ID, wallet_addr, 1, 0, act_remove_signer2_hash, DEADLINE)
     sig_rem_s2_s0 = sign_det(d_rem_s2_dir0, cli.CTX_DIRECT, sks[0])
     sig_rem_s2_s1 = sign_det(d_rem_s2_dir0, cli.CTX_DIRECT, sks[1])
 
-    # --- Flow G: Governance ADD_SIGNER(s3) via executeDirect (epoch=1, directNonce=0 -> signers 0, 1) ---
-    d_add_s3_dir0 = cli.direct_digest(CHAIN_ID, wallet_addr, 1, 0, act_add_signer3_hash, DEADLINE)
-    sig_add_s3_s0 = sign_det(d_add_s3_dir0, cli.CTX_DIRECT, sks[0])
-    sig_add_s3_s1 = sign_det(d_add_s3_dir0, cli.CTX_DIRECT, sks[1])
-
-    # --- Flow H: Governance SET_EXECUTION_DELAY(3600) via executeDirect (epoch=1, directNonce=0 -> signers 0, 1) ---
+    # --- Flow F: Governance SET_EXECUTION_DELAY(3600) via executeDirect (epoch=1, directNonce=0) ---
     d_delay_dir0 = cli.direct_digest(CHAIN_ID, wallet_addr, 1, 0, act_set_delay_hash, DEADLINE)
     sig_delay_s0 = sign_det(d_delay_dir0, cli.CTX_DIRECT, sks[0])
     sig_delay_s1 = sign_det(d_delay_dir0, cli.CTX_DIRECT, sks[1])
 
-    # --- Flow I: EIP-1271 signature for msgHash (epoch=1 -> signers 0, 2) ---
+    # --- Flow G: EIP-1271 signature for msgHash (epoch=1 -> signers 0, 2) ---
     erc1271_msg = hashlib.sha256(b"Permit2:Swap:1000USDC").digest()
     d_1271 = cli.erc1271_digest(CHAIN_ID, wallet_addr, 1, erc1271_msg)
     sig_1271_s0 = sign_det(d_1271, cli.CTX_ERC1271, sks[0])
     sig_1271_s0_alt = sign_det(d_1271, cli.CTX_ERC1271, sks[0], salt_tag="rerandomized-1271")
     sig_1271_s2 = sign_det(d_1271, cli.CTX_ERC1271, sks[2])
     packed_1271_valid = cli.pack_erc1271_signatures([(pks[0], sig_1271_s0), (pks[2], sig_1271_s2)])
-    packed_1271_dup = cli.pack_erc1271_signatures([(pks[0], sig_1271_s0), (pks[0], sig_1271_s0_alt)])
+    packed_1271_dup = cli.pack_erc1271_signatures(
+        [(pks[0], sig_1271_s0), (pks[0], sig_1271_s0_alt)], allow_duplicates=True
+    )
 
-    # --- Flow J: Cross-context attack sig: sign d_dir0 using CTX_ERC1271 instead of CTX_DIRECT! ---
+    # --- Flow H: Cross-context attack sig: sign d_dir0 using CTX_ERC1271 instead of CTX_DIRECT ---
     sig_wrong_ctx_s0 = sign_det(d_dir0, cli.CTX_ERC1271, sks[0])
 
-    # --- Flow K: Epoch-2 proposal (after REMOVE_SIGNER(s2) bumped epoch 1 -> 2) ---
+    # --- Flow I: Epoch-2 unpause (after REMOVE_SIGNER(s2) bumped epoch 1 -> 2, directNonce=1) ---
     d_ep2_unpause = cli.direct_digest(CHAIN_ID, wallet_addr, 2, 1, act_unpause_hash, DEADLINE)
     sig_ep2_unpause_s0 = sign_det(d_ep2_unpause, cli.CTX_DIRECT, sks[0])
     sig_ep2_unpause_s1 = sign_det(d_ep2_unpause, cli.CTX_DIRECT, sks[1])
 
     return {
         "wallet": wallet_addr,
+        "proposalSalt": "0x" + PROPOSAL_SALT.hex(),
+        "proposalId0": "0x" + prop0_id.hex(),
         "actionCallHash": "0x" + act_call_hash.hex(),
         "actionBatchHash": "0x" + act_batch_hash.hex(),
         "erc1271MsgHash": "0x" + erc1271_msg.hex(),
@@ -151,12 +145,8 @@ def build_wallet_suite(wallet_addr: str, keys):
         "sigCancel0S0": "0x" + sig_cancel0_s0.hex(),
         "sigCancel0S2": "0x" + sig_cancel0_s2.hex(),
         "sigPause0S2": "0x" + sig_pause0_s2.hex(),
-        "sigUnpauseDir0S0": "0x" + sig_unpause_dir0_s0.hex(),
-        "sigUnpauseDir0S1": "0x" + sig_unpause_dir0_s1.hex(),
         "sigRemS2S0": "0x" + sig_rem_s2_s0.hex(),
         "sigRemS2S1": "0x" + sig_rem_s2_s1.hex(),
-        "sigAddS3S0": "0x" + sig_add_s3_s0.hex(),
-        "sigAddS3S1": "0x" + sig_add_s3_s1.hex(),
         "sigDelayS0": "0x" + sig_delay_s0.hex(),
         "sigDelayS1": "0x" + sig_delay_s1.hex(),
         "packed1271Valid": "0x" + packed_1271_valid.hex(),
@@ -168,12 +158,10 @@ def build_wallet_suite(wallet_addr: str, keys):
 
 
 def main():
-    from concurrent.futures import ProcessPoolExecutor
-
     t0 = time.time()
     print("Deriving 5 SLH-DSA-SHA2-128s test keypairs...")
     keys = [derive_keypair(f"signer-{i}") for i in range(5)]
-    print(f"Keypairs derived in {time.time() - t0:.2f}s. Signing POC & Optimized wallet suites in parallel...")
+    print(f"Keypairs derived in {time.time() - t0:.2f}s. Signing POC & Optimized suites in parallel...")
 
     with ProcessPoolExecutor(max_workers=2) as pool:
         f_poc = pool.submit(build_wallet_suite, WALLET_POC, keys)
@@ -184,6 +172,7 @@ def main():
     out = {
         "chainId": CHAIN_ID,
         "deadline": DEADLINE,
+        "proposalSalt": "0x" + PROPOSAL_SALT.hex(),
         "targetRecipient": TARGET_RECIPIENT,
         "targetReceiver": TARGET_RECEIVER,
         "pubKeys": ["0x" + k[1].hex() for k in keys],
