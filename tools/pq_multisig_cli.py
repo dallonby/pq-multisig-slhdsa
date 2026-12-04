@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
+import decimal
 import errno
 import getpass
 import hashlib
@@ -1465,6 +1467,240 @@ def _cmd_sign(args: argparse.Namespace) -> None:
     print(json.dumps(_sign_and_format(sk, pk, digest, ctx, args.deterministic), indent=2))
 
 
+# Well-known chain names and canonical ERC-20 token metadata for human-readable pre-signing review
+_CHAIN_NAMES: Dict[int, str] = {
+    1: "Ethereum Mainnet",
+    10: "OP Mainnet",
+    8453: "Base Mainnet",
+    42161: "Arbitrum One",
+    11155111: "Ethereum Sepolia",
+    84532: "Base Sepolia",
+}
+
+_KNOWN_TOKENS: Dict[Tuple[int, str], Tuple[str, int]] = {
+    # Ethereum Mainnet (1)
+    (1, "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"): ("USDC", 6),
+    (1, "0xdac17f958d2ee523a2206206994597c13d831ec7"): ("USDT", 6),
+    (1, "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"): ("WETH", 18),
+    (1, "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"): ("WBTC", 8),
+    (1, "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"): ("cbBTC", 8),
+    (1, "0x6b175474e89094c44da98b954eedeac495271d0f"): ("DAI", 18),
+    # Base Mainnet (8453)
+    (8453, "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"): ("USDC", 6),
+    (8453, "0x4200000000000000000000000000000000000006"): ("WETH", 18),
+    (8453, "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"): ("cbBTC", 8),
+    # Arbitrum One (42161)
+    (42161, "0xaf88d065e77c8cc2239327c5edb3a432268e5831"): ("USDC", 6),
+    (42161, "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"): ("USDT", 6),
+    (42161, "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"): ("WETH", 18),
+}
+
+_MAX_UINT256 = (1 << 256) - 1
+
+
+def _fmt_units(raw: int, decimals: int) -> str:
+    if raw == 0:
+        return "0"
+    with decimal.localcontext() as ctx:
+        ctx.prec = 80
+        val = decimal.Decimal(raw) / (decimal.Decimal(10) ** decimals)
+        s = format(val, "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s
+
+
+def _fmt_token_amount(chain_id: Optional[int], target: str, raw: int) -> Tuple[str, str]:
+    tok = _KNOWN_TOKENS.get((chain_id, target.lower())) if chain_id is not None else None
+    if raw == _MAX_UINT256:
+        if tok:
+            return f"UNLIMITED (MAX_UINT256) {tok[0]}", f"{tok[0]} ({target})"
+        return "UNLIMITED (MAX_UINT256) raw units", target
+    if tok:
+        sym, dec = tok
+        return f"{_fmt_units(raw, dec)} {sym} (raw {raw})", f"{sym} ({target})"
+    return f"{raw} raw units (unknown decimals — verify token contract!)", target
+
+
+def _decode_abi_address_word(word: bytes) -> Optional[str]:
+    if len(word) != 32 or word[:12] != b"\x00" * 12:
+        return None
+    return "0x" + word[12:].hex()
+
+
+def _format_human_call_lines(
+    idx: int,
+    target: str,
+    value: int,
+    min_gas: int,
+    data: bytes,
+    *,
+    chain_id: Optional[int] = None,
+) -> List[str]:
+    eth_str = f"{_fmt_units(value, 18)} ETH" + (f" ({value} wei)" if value != 0 else "")
+    lines: List[str] = []
+
+    if len(data) == 0:
+        lines.append(f"  call[{idx}]:  Native ETH transfer -> {eth_str}")
+        lines.append(f"            To:        {target}")
+        lines.append(f"            GasFloor:  minPreCallGas={min_gas}")
+        return lines
+
+    sel = data[:4]
+    decoded = False
+
+    if sel == bytes.fromhex("a9059cbb") and len(data) == 68:
+        to_addr = _decode_abi_address_word(data[4:36])
+        if to_addr is not None:
+            raw_amt = int.from_bytes(data[36:68], "big")
+            amt_str, tok_label = _fmt_token_amount(chain_id, target, raw_amt)
+            lines.append(f"  call[{idx}]:  ERC-20 transfer -> {amt_str}")
+            lines.append(f"            To:        {to_addr}")
+            lines.append(f"            Token:     {tok_label}")
+            decoded = True
+    elif sel == bytes.fromhex("095ea7b3") and len(data) == 68:
+        spender = _decode_abi_address_word(data[4:36])
+        if spender is not None:
+            raw_amt = int.from_bytes(data[36:68], "big")
+            amt_str, tok_label = _fmt_token_amount(chain_id, target, raw_amt)
+            lines.append(f"  call[{idx}]:  ERC-20 approve -> {amt_str}")
+            lines.append(f"            Spender:   {spender}")
+            lines.append(f"            Token:     {tok_label}")
+            if raw_amt == _MAX_UINT256:
+                lines.append("            [WARN]     UNLIMITED token allowance (MAX_UINT256)!")
+            decoded = True
+    elif sel == bytes.fromhex("23b872dd") and len(data) == 100:
+        from_addr = _decode_abi_address_word(data[4:36])
+        to_addr = _decode_abi_address_word(data[36:68])
+        if from_addr is not None and to_addr is not None:
+            raw_amt = int.from_bytes(data[68:100], "big")
+            amt_str, tok_label = _fmt_token_amount(chain_id, target, raw_amt)
+            lines.append(f"  call[{idx}]:  ERC-20 transferFrom -> {amt_str}")
+            lines.append(f"            From:      {from_addr}")
+            lines.append(f"            To:        {to_addr}")
+            lines.append(f"            Token:     {tok_label}")
+            decoded = True
+    elif sel == bytes.fromhex("d0e30db0") and len(data) == 4:
+        lines.append(f"  call[{idx}]:  WETH/Contract deposit()  (value={eth_str})")
+        lines.append(f"            Contract:  {target}")
+        decoded = True
+    elif sel == bytes.fromhex("2e1a7d4d") and len(data) == 36:
+        raw_amt = int.from_bytes(data[4:36], "big")
+        amt_str, tok_label = _fmt_token_amount(chain_id, target, raw_amt)
+        lines.append(f"  call[{idx}]:  WETH/Contract withdraw({amt_str})")
+        lines.append(f"            Contract:  {tok_label}")
+        decoded = True
+
+    if not decoded:
+        sel_hex = "0x" + sel.hex() if len(data) >= 4 else f"<short:{len(data)}B>"
+        lines.append(f"  call[{idx}]:  [CUSTOM CONTRACT CALL] selector={sel_hex} ({len(data)} bytes)")
+        lines.append(f"            Contract:  {target}")
+        lines.append("            [WARN]     Unrecognized selector — verify raw calldata independently before signing!")
+
+    lines.append(f"            ETH sent:  {eth_str}")
+    lines.append(f"            GasFloor:  minPreCallGas={min_gas}")
+    lines.append(f"            RawData:   0x{data.hex()}")
+    if min_gas == 0:
+        lines.append(
+            f"            [WARN]     Contract call ({len(data)} B) has minPreCallGas=0. If the target "
+            "swallows inner OOG, an untrusted relayer could under-gas and consume the proposal/nonce."
+        )
+    return lines
+
+
+def _format_human_action_review(
+    kind: int,
+    calls: Sequence[Tuple[str, int, int, bytes]],
+    signer_a: bytes,
+    signer_b: bytes,
+    param: int,
+    act_hash: bytes,
+    *,
+    chain_id: Optional[int] = None,
+    wallet: Optional[str] = None,
+    mode: Optional[str] = None,
+    epoch: Optional[int] = None,
+    deadline: Optional[int] = None,
+    mode_summary: Optional[str] = None,
+    digest: Optional[bytes] = None,
+) -> str:
+    out: List[str] = []
+    out.append("==================== REVIEW BEFORE SIGNING ====================")
+    out.append(f"Action:   {KIND_NAMES[kind]} (kind={kind})")
+    if chain_id is not None:
+        cname = _CHAIN_NAMES.get(chain_id, f"Chain {chain_id}")
+        out.append(f"Network:  {cname} (chainId={chain_id})")
+    if wallet is not None:
+        out.append(f"Vault:    {wallet}")
+    if mode is not None:
+        ep_part = f"epoch={epoch}, " if epoch is not None else ""
+        ms_part = mode_summary or ""
+        out.append(f"Mode:     {mode} ({ep_part}{ms_part})")
+    if deadline is not None:
+        try:
+            dt = datetime.datetime.fromtimestamp(deadline, tz=datetime.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S UTC"
+            )
+            out.append(f"Expires:  {dt} (unix {deadline})")
+        except (OverflowError, OSError, ValueError):
+            out.append(f"Expires:  unix {deadline}")
+    out.append("---------------------------------------------------------------")
+
+    if kind in (0, 1):
+        for idx, (target, value, min_gas, data) in enumerate(calls):
+            out.extend(_format_human_call_lines(idx, target, value, min_gas, data, chain_id=chain_id))
+    elif kind == 2:
+        out.append(f"  ADD SIGNER:          0x{signer_a.hex()}")
+        out.append("  Effect:              Adds this SLH-DSA pubkey & bumps signerEpoch")
+    elif kind == 3:
+        out.append(f"  REMOVE SIGNER:       0x{signer_a.hex()}")
+        out.append("  Effect:              Removes this SLH-DSA pubkey & bumps signerEpoch")
+    elif kind == 4:
+        out.append(f"  REPLACE SIGNER OLD:  0x{signer_a.hex()}")
+        out.append(f"  REPLACE SIGNER NEW:  0x{signer_b.hex()}")
+        out.append("  Effect:              Atomically swaps signer & bumps signerEpoch")
+    elif kind == 5:
+        out.append(f"  SET THRESHOLD:       {param} required signatures (bumps signerEpoch)")
+    elif kind == 6:
+        out.append(f"  SET PAUSE THRESHOLD: {param} required pause signatures (bumps signerEpoch)")
+    elif kind == 7:
+        hrs = param / 3600.0
+        out.append(f"  SET TIMELOCK DELAY:  {param} seconds ({hrs:.2f} hours)")
+        if param > 0:
+            out.append("  Effect:              Enables timelock; disables executeDirect & ERC-1271")
+        else:
+            out.append("  Effect:              Disables timelock; enables executeDirect & ERC-1271")
+    elif kind == 8:
+        out.append(f"  SET PAUSED:          {'PAUSE VAULT (1)' if param == 1 else 'UNPAUSE VAULT (0)'}")
+
+    out.append("---------------------------------------------------------------")
+    out.append(f"actionHash: 0x{act_hash.hex()}")
+    if digest is not None:
+        out.append(f"digest:     0x{digest.hex()}")
+    out.append("===============================================================")
+    return "\n".join(out) + "\n"
+
+
+def _cmd_inspect_action(args: argparse.Namespace) -> None:
+    kind, calls, signer_a, signer_b, param, _ = _load_action_json(args.action_file)
+    _validate_action_fields(kind, calls, signer_a, signer_b, param, wallet=args.wallet)
+    act_hash = hash_action(kind, calls, signer_a, signer_b, param)
+    print(
+        _format_human_action_review(
+            kind,
+            calls,
+            signer_a,
+            signer_b,
+            param,
+            act_hash,
+            chain_id=args.chain_id,
+            wallet=args.wallet,
+            deadline=args.deadline,
+        ),
+        end="",
+    )
+
+
 def _cmd_sign_action(args: argparse.Namespace) -> None:
     if args.deadline == 0:
         raise ValueError("deadline must be non-zero (on-chain ZeroDeadline)")
@@ -1482,7 +1718,7 @@ def _cmd_sign_action(args: argparse.Namespace) -> None:
         digest = proposal_digest(args.chain_id, args.wallet, args.epoch, pid, act_hash, args.deadline)
         ctx = CTX_PROPOSAL
         extra = {"proposalId": "0x" + pid.hex(), "salt": "0x" + salt.hex()}
-        mode_summary = f"salt=0x{salt.hex()} proposalId=0x{pid.hex()}"
+        mode_summary = f"salt=0x{salt.hex()}, proposalId=0x{pid.hex()}"
     else:
         if args.nonce is None:
             raise ValueError("--nonce is required when --mode direct")
@@ -1493,26 +1729,25 @@ def _cmd_sign_action(args: argparse.Namespace) -> None:
         extra = {"directNonce": args.nonce}
         mode_summary = f"directNonce={args.nonce}"
 
-    # Print complete human-readable authorization payload BEFORE prompting YubiKey touch!
+    # Print decoded human-readable authorization payload BEFORE prompting YubiKey PIN/touch!
     sys.stderr.write(
-        f"[SIGN-ACTION] mode={args.mode} chainId={args.chain_id} wallet={args.wallet} "
-        f"epoch={args.epoch} deadline={args.deadline} {mode_summary}\n"
-        f"  kind={KIND_NAMES[kind]}({kind}) calls={len(calls)} "
-        f"signerA=0x{signer_a.hex()} signerB=0x{signer_b.hex()} param={param}\n"
-        f"  actionHash=0x{act_hash.hex()} digest=0x{digest.hex()}\n"
-    )
-    for idx, (target, value, min_gas, data) in enumerate(calls):
-        sys.stderr.write(
-            f"  call[{idx}] target={target} value={value} minPreCallGas={min_gas} "
-            f"dataLen={len(data)} data=0x{data.hex()}\n"
+        _format_human_action_review(
+            kind,
+            calls,
+            signer_a,
+            signer_b,
+            param,
+            act_hash,
+            chain_id=args.chain_id,
+            wallet=args.wallet,
+            mode=args.mode,
+            epoch=args.epoch,
+            deadline=args.deadline,
+            mode_summary=mode_summary,
+            digest=digest,
         )
-        if len(data) > 0 and min_gas == 0:
-            sys.stderr.write(
-                f"  [WARN] call[{idx}] invokes contract calldata ({len(data)} B) with minPreCallGas=0. "
-                "If the target catches inner out-of-gas errors, an untrusted relayer could under-gas "
-                "execution and consume the proposal/nonce. Set a fork-sized minPreCallGas for "
-                "gas-sensitive contract calls.\n"
-            )
+    )
+    sys.stderr.flush()
 
     sk, pk = _load_signer_credentials(args)
     out = _sign_and_format(sk, pk, digest, ctx, args.deterministic)
@@ -1655,7 +1890,17 @@ def main() -> None:
     p_sign.add_argument("--deterministic", action="store_true")
     p_sign.set_defaults(func=_cmd_sign)
 
-    p_sa = sub.add_parser("sign-action", help="Compute digest from structured Action JSON and sign (anti-blind-signing)")
+    p_ia = sub.add_parser(
+        "inspect-action",
+        help="Decode an Action JSON into plain English (ETH, ERC-20 transfer/approve, governance) without signing",
+    )
+    p_ia.add_argument("--action-file", required=True)
+    p_ia.add_argument("--chain-id", type=int, default=None, help="Optional chainId for network & known token symbol lookup")
+    p_ia.add_argument("--wallet", default=None, help="Optional vault address for self-call validation")
+    p_ia.add_argument("--deadline", type=int, default=None, help="Optional unix deadline to display in UTC")
+    p_ia.set_defaults(func=_cmd_inspect_action)
+
+    p_sa = sub.add_parser("sign-action", help="Decode & sign a structured Action JSON with anti-blind-signing review")
     sa_src = p_sa.add_mutually_exclusive_group(required=True)
     sa_src.add_argument("--yubikey-label", help="Zero-file resident YubiKey signer label (e.g. tommy)")
     sa_src.add_argument("--yubikey", help="Optional YubiKey descriptor JSON (*.yk.json)")
