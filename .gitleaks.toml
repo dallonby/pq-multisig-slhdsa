@@ -1,0 +1,29 @@
+title = "PQMultisig SLH-DSA Gitleaks Configuration"
+
+[extend]
+# Inherit the complete built-in Gitleaks ruleset (AWS, GitHub, GCP, PEM keys, API tokens, etc.)
+useDefault = true
+
+[[rules]]
+id = "slh-dsa-secret-key"
+description = "SLH-DSA-SHA2-128s secret key or seed material (FIPS 205 SK / skSeed / skPrf)"
+regex = '''(?i)(?:secret_?key|sk_?seed|sk_?prf|slh_?sk)["']?\s*[:=]\s*["']?(?:0x)?[0-9a-f]{32,128}["']?'''
+tags = ["key", "post-quantum", "slh-dsa"]
+  [rules.allowlist]
+  description = "Official public NIST FIPS 205 ACVP test vectors only"
+  paths = [
+    '''^test/vectors/acvp/sha2_128s_keyGen\.json$''',
+    '''^test/vectors/acvp/sha2_128s_sigGen\.json$''',
+  ]
+
+[[rules]]
+id = "evm-private-key"
+description = "32-byte EVM hex private key assignment"
+regex = '''(?i)(?:private_?key|priv_?key|deployer_?key|wallet_?key|eth_?key)["']?\s*[:=]\s*["']?(?:0x)?[0-9a-f]{64}["']?'''
+tags = ["key", "evm"]
+
+[[rules]]
+id = "bip39-mnemonic"
+description = "BIP-39 mnemonic seed phrase assignment"
+regex = '''(?i)(?:mnemonic|seed_?phrase)["']?\s*[:=]\s*["']([a-z]{3,10}\s+){11,23}[a-z]{3,10}["']'''
+tags = ["key", "mnemonic"]
