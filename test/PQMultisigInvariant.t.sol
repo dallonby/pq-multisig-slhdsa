@@ -283,6 +283,7 @@ contract PQMultisigInvariantTest is Test {
         assertLe(poc.signerCount(), 64);
         assertGe(poc.pauseThreshold(), 1);
         assertLe(poc.pauseThreshold(), poc.threshold());
+        assertLe(poc.pauseThreshold(), 16);
     }
 
     function invariant_SignerBijectionAndSlotPopcount() public view {
@@ -322,8 +323,8 @@ contract PQMultisigInvariantTest is Test {
         }
     }
 
-    function invariant_PausedBlocksERC1271() public view {
-        if (poc.paused()) {
+    function invariant_PausedOrTimelockedBlocksERC1271() public view {
+        if (poc.paused() || poc.executionDelay() != 0) {
             assertEq(poc.isValidSignature(bytes32(uint256(1)), hex"00"), bytes4(0xffffffff));
             assertEq(opt.isValidSignature(bytes32(uint256(1)), hex"00"), bytes4(0xffffffff));
         }

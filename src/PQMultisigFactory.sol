@@ -12,6 +12,7 @@ import {PQMultisigWalletOptimized} from "./optimized/PQMultisigWalletOptimized.s
 ///      so callers cannot pre-fund counterfactual addresses for undeployable parameters.
 contract PQMultisigFactory {
     uint8 internal constant MAX_SIGNERS = 64;
+    uint8 internal constant MAX_PAUSE_THRESHOLD = 16;
     uint64 internal constant MAX_EXECUTION_DELAY = 30 days;
 
     event WalletDeployed(
@@ -85,7 +86,9 @@ contract PQMultisigFactory {
         uint256 count = initialSigners.length;
         if (count == 0 || count > MAX_SIGNERS) revert IPQMultisigWallet.InvalidSignerSet();
         if (threshold == 0 || threshold > count) revert IPQMultisigWallet.InvalidThreshold();
-        if (pauseThreshold == 0 || pauseThreshold > threshold) revert IPQMultisigWallet.InvalidPauseThreshold();
+        if (pauseThreshold == 0 || pauseThreshold > threshold || pauseThreshold > MAX_PAUSE_THRESHOLD) {
+            revert IPQMultisigWallet.InvalidPauseThreshold();
+        }
         if (executionDelay > MAX_EXECUTION_DELAY) revert IPQMultisigWallet.InvalidExecutionDelay();
 
         for (uint256 i = 0; i < count;) {

@@ -44,14 +44,14 @@ Built in **two 100% ABI-, event-, error-, digest-, and invariant-identical tiers
 
 Both `SLHDSASha2_128sOptimized` and `PQMultisigFactory` are **100% stateless, immutable, ownerless** singletons deployed via deterministic `CREATE2` (`salt = bytes32(0)` via `0x4e59b44847b379578588920cA78FbF26c0B4956C`, compiled with `solc 0.8.39 --via-ir`). Users on deployed networks can verify the bytecode & `VERIFIER_CODEHASH` and go straight to **Step 3 (`deployWallet`)**:
 
-| Network | Chain ID | `SLHDSASha2_128sOptimized` (`VERIFIER`) | `PQMultisigFactory` (`FACTORY`) | Verification |
+| Network | Chain ID | `SLHDSASha2_128sOptimized` (`VERIFIER`) | `PQMultisigFactory` (`FACTORY` v2) | Verification |
 |---|---:|---|---|---|
-| **Ethereum Mainnet** | `1` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://etherscan.io/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Etherscan Verified** ([Verifier](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Factory](https://etherscan.io/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code)) · **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/1/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/1/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) |
-| **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Basescan Verified** ([Verifier](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Factory](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code)) · **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/8453/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) |
+| **Ethereum Mainnet** | `1` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | `0x5d90213C1b3C826Db815a42039CF12A270d4BbaC` *(deterministic v2 CREATE2)* | **Verifier Verified:** [Etherscan](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Sourcify](https://repo.sourcify.dev/1/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) |
+| **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | `0x5d90213C1b3C826Db815a42039CF12A270d4BbaC` *(deterministic v2 CREATE2)* | **Verifier Verified:** [Basescan](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Sourcify](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) |
 
 - **Canonical `VERIFIER_CODEHASH` (`solc 0.8.39 --via-ir`)**: `0xdf6137ce4331c57999b1e67172199fa41beb0e4e537c60ea8904829e13d46ac2`
-- **Canonical `FACTORY` codehash (`solc 0.8.39 --via-ir`)**: `0x94ae6a562835dc45282125aa444a13c6ee1da5d2f9ffc728b98c0a1767cfacd5`
-- Running `FOUNDRY_PROFILE=solc forge script script/Deploy.s.sol:DeployPQMultisig --broadcast` on any other EVM chain (Ethereum Mainnet, Arbitrum, Optimism, etc.) deploys to the **exact same two addresses**.
+- **Canonical v2 `FACTORY` codehash (`solc 0.8.39 --via-ir`)**: `0x974f6b430daa6300e715d626133da737f07bc629046919bddb16404e9c4d46b3` *(v2 hardens `isValidSignature` to return `0xffffffff` whenever `executionDelay != 0` and caps `MAX_PAUSE_THRESHOLD = 16` for EIP-7825's 16.77M tx gas cap; legacy v1 factory `0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5` is superseded)*
+- Running `FOUNDRY_PROFILE=solc forge script script/Deploy.s.sol:DeployPQMultisig --broadcast` on any EVM chain deploys to the **exact same two addresses** (and automatically skips the already-deployed Verifier). See [AGENTS.md](AGENTS.md) for a complete agent-ready operations runbook.
 
 ---
 
@@ -70,7 +70,9 @@ Plug your YubiKey into **any computer** — even a brand-new laptop years from n
 
 > **Why we intentionally avoid PIV / `age-plugin-yubikey`:** PIV encryption wraps keys using classical P-256 / RSA, reintroducing harvest-now-decrypt-later exposure if an encrypted file is stolen. Both modes above rely purely on symmetric MACs (`HMAC-SHA-256` / `HMAC-SHA1` + `scrypt` + `HKDF-SHA-512`).
 >
-> **Safety guard:** Running `yubikey-init --label <name>` twice on the same YubiKey detects the existing resident credential and **refuses to overwrite it** (unless `--overwrite` is explicitly passed). Setting a FIDO2 PIN on your YubiKey is strongly recommended for physical theft protection.
+> **Safety guards:**
+> - **Mandatory FIDO2 PIN (`userVerification: "required"`):** CTAP 2.1 authenticators store separate `hmac-secret` values for with-UV vs. without-UV. Requiring a FIDO2 PIN at both init and signing guarantees your derived public key can never silently change if you add a PIN later. Set a FIDO2 PIN on your YubiKey first (`ykman fido access change-pin` or Yubico Authenticator).
+> - **Fail-closed overwrite protection:** `yubikey-init --label <name>` refuses to overwrite unless the YubiKey positively confirms no credential exists for that label (`CTAP2_ERR_NO_CREDENTIALS`), or `--overwrite` is explicitly passed.
 
 **Recommended 2-of-3 hardware redundancy layout:**
 - **Signer 0:** YubiKey #1 (`yubikey-init --label signer0`, FIDO2 PIN + touch — zero files)
@@ -121,7 +123,7 @@ cd pq-multisig-slhdsa
 forge build --sizes
 FOUNDRY_PROFILE=solc forge build --sizes
 
-# Run all 32 tests (56 on-chain NIST ACVP vectors x2, differential fuzzing,
+# Run all 34 tests (56 on-chain NIST ACVP vectors x2, differential fuzzing,
 # adversarial regressions, and 4,096-call stateful differential invariants)
 forge test -vv --gas-limit 1000000000
 FOUNDRY_PROFILE=solc forge test -vv --gas-limit 1000000000
@@ -166,7 +168,7 @@ On **Ethereum Mainnet** and **Base Mainnet**, both singletons live at the **exac
 ```bash
 export RPC_URL="https://ethereum-rpc.publicnode.com"   # or https://mainnet.base.org
 export VERIFIER="0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A"
-export FACTORY="0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5"
+export FACTORY="0x5d90213C1b3C826Db815a42039CF12A270d4BbaC"
 ```
 
 On any other chain without a canonical deployment yet, deploy them once with deterministic `CREATE2` using a Foundry encrypted keystore (`cast wallet import relayer --interactive`) — never paste raw private keys into your shell:

@@ -32,8 +32,9 @@ This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wa
    - Governance operations (`ADD_SIGNER`, `REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_THRESHOLD`, `SET_PAUSE_THRESHOLD`, `SET_EXECUTION_DELAY`, `SET_PAUSED`) are dedicated `ProposalKind` variants with zero unused fields permitted.
    - Full `Action` payloads are emitted in `ProposalCreated` and `DirectExecuted` logs so off-chain watchtowers do not depend on raw relayer calldata decoding (mitigating lazy-calldata negative nested offset obfuscation).
 7. **Non-Brickable Emergency Pause**:
-   - `emergencyPause` requires `pauseThreshold` distinct active signers (`1 <= pauseThreshold <= threshold`) and is exempt from `executionDelay`.
+   - `emergencyPause` requires `pauseThreshold` distinct active signers (`1 <= pauseThreshold <= min(threshold, MAX_PAUSE_THRESHOLD = 16)`) and is exempt from `executionDelay`. Capping `MAX_PAUSE_THRESHOLD = 16` keeps atomic `emergencyPause` (~12.3M gas at 16 proofs) safely below EIP-7825's `16,777,216` per-transaction gas cap.
    - While `paused == true`, external calls (`CALL`, `BATCH_CALL`) and `ERC-1271` verification are blocked, **but full-quorum (`threshold`) governance actions remain live**.
+   - While `executionDelay != 0` (timelocked vault), both `executeDirect` AND `isValidSignature` (ERC-1271) are disabled so EIP-3009 (`USDC.transferWithAuthorization`) and Permit2 calls can never bypass the timelock.
    - **Operational recovery ordering**: always execute `REMOVE_SIGNER` / `REPLACE_SIGNER` (bumping `signerEpoch`) **before** `SET_PAUSED(0)` when evicting a compromised signer with `pauseThreshold == 1`.
 8. **EVM & Relayer Execution Hardening**:
    - Strict Checks-Effects-Interactions (CEI) + storage reentrancy lock (`_config` lock byte re-read post-body).
@@ -46,12 +47,12 @@ This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wa
 ## 2. Formal Security Invariants
 Continuously asserted across `PQMultisigWalletPOC` and `PQMultisigWalletOptimized`:
 - `INV-1` (No Lockout): `1 <= threshold <= signerCount <= MAX_SIGNERS (64)` ALWAYS holds.
-- `INV-2` (Pause Quorum Bounds): `1 <= pauseThreshold <= threshold` ALWAYS holds.
+- `INV-2` (Pause Quorum Bounds): `1 <= pauseThreshold <= min(threshold, MAX_PAUSE_THRESHOLD (16))` ALWAYS holds (safely below EIP-7825's 16.77M tx gas cap).
 - `INV-3` (Signer Bijection): Every active signer has `pubKey != bytes32(0)`, unique `pubKey`, unique bit slot in `[0, 63]`, and `popcount(activeSlotMask) == signerCount`.
 - `INV-4` (Epoch Monotonicity): `signerEpoch` never decreases and increments on every signer-set or threshold mutation.
 - `INV-5` (No Stale Execution): No proposal with `proposal.epoch != signerEpoch`, `executed == true`, `canceled == true`, `block.timestamp > deadline`, `!quorumReached`, `approvalCount < threshold`, or `block.timestamp < readyAt` can ever execute.
 - `INV-6` (No Duplicate Signer Weight): A single signer can contribute at most weight `1` to any approval, cancel, direct execution, pause, or ERC-1271 check—even with re-randomized SLH-DSA signatures.
-- `INV-7` (No Timelock Bypass): Whenever `executionDelay > 0`, `executeDirect` MUST revert.
+- `INV-7` (No Timelock Bypass): Whenever `executionDelay > 0`, `executeDirect` MUST revert and `isValidSignature` (ERC-1271) MUST return `0xffffffff`.
 - `INV-8` (Paused Blocks Outflow & ERC-1271): Whenever `paused == true`, external `CALL`/`BATCH_CALL` executions revert and `isValidSignature` returns `0xffffffff`.
 - `INV-9` (POC == Assembly & Solar == Solc Equivalence): Reference vs. Optimized verifiers and POC vs. Optimized wallets maintain identical semantics under both Solar 0.3.1 and `solc 0.8.39 --via-ir`.
 
@@ -70,4 +71,7 @@ Continuously asserted across `PQMultisigWalletPOC` and `PQMultisigWalletOptimize
 | Relayer obfuscating calldata via negative nested ABI offsets | Full `Action` emitted directly in `ProposalCreated` / `DirectExecuted` logs |
 | Malicious target returning 100 KB+ returndata (returnbomb) | Zero-copy success return buffer + 1,024-byte capped revert bubbling |
 | Reentrancy during external call | CEI + storage reentrancy lock (`_config` re-read post-body) |
-| Off-chain keyfile TOCTOU / blind signing / repo secret leak | Atomic `0o600` `O_EXCL | O_NOFOLLOW` keygen, `sign-action` CLI, SHA-pinned Gitleaks CI + ACVP SHA-256 lock |
+| Timelock bypass via ERC-1271 (USDC EIP-3009 / Permit2) | `isValidSignature` returns `0xffffffff` whenever `executionDelay != 0` or `paused == true` |
+| Single-tx `emergencyPause` exceeding EIP-7825 16.77M tx gas cap | Hard cap `MAX_PAUSE_THRESHOLD = 16` (~12.3M gas) enforced in constructors, Factory, governance, and CLI |
+| CTAP 2.1 silent YubiKey key rotation after adding a FIDO2 PIN / accidental overwrite | Mandatory `userVerification: "required"` on all FIDO2 ops + fail-closed `yubikey-init` (requires positive `0x2E NO_CREDENTIALS` or explicit `--overwrite`) |
+| Off-chain keyfile TOCTOU / blind signing / repo secret leak | Atomic `0o600` `O_EXCL | O_NOFOLLOW` keygen, `sign-action` CLI (`minPreCallGas=0` contract-call warning), SHA-pinned Gitleaks CI + ACVP SHA-256 lock |

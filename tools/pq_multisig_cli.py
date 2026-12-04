@@ -94,6 +94,7 @@ KIND_MAP = {
 VALID_KINDS = frozenset(KIND_MAP.values())
 KIND_NAMES = {v: k for k, v in KIND_MAP.items()}
 MAX_SIGNERS = 64
+MAX_PAUSE_THRESHOLD = 16
 MAX_BATCH_CALLS = 32
 MAX_EXECUTION_DELAY = 30 * 24 * 3600
 _ACTION_KEYS = frozenset({"kind", "calls", "signerA", "signerB", "param"})
@@ -335,9 +336,12 @@ def _validate_action_fields(
     elif kind == 4:  # REPLACE_SIGNER
         if len(calls) != 0 or signer_a == zero_b32 or signer_b == zero_b32 or signer_a == signer_b or param != 0:
             raise ValueError("Invalid REPLACE_SIGNER action: requires distinct non-zero signerA and signerB only")
-    elif kind in (5, 6):  # SET_THRESHOLD, SET_PAUSE_THRESHOLD
+    elif kind == 5:  # SET_THRESHOLD
         if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or not (1 <= param <= MAX_SIGNERS):
-            raise ValueError(f"Invalid threshold action: requires param in [1, {MAX_SIGNERS}] only")
+            raise ValueError(f"Invalid SET_THRESHOLD action: requires param in [1, {MAX_SIGNERS}] only")
+    elif kind == 6:  # SET_PAUSE_THRESHOLD
+        if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or not (1 <= param <= MAX_PAUSE_THRESHOLD):
+            raise ValueError(f"Invalid SET_PAUSE_THRESHOLD action: requires param in [1, {MAX_PAUSE_THRESHOLD}] only")
     elif kind == 7:  # SET_EXECUTION_DELAY
         if len(calls) != 0 or signer_a != zero_b32 or signer_b != zero_b32 or param > MAX_EXECUTION_DELAY:
             raise ValueError(f"Invalid SET_EXECUTION_DELAY action: requires param <= {MAX_EXECUTION_DELAY} only")
@@ -753,6 +757,36 @@ def _select_resident_assertion_index(assertions: Sequence[Any], label: str) -> i
     )
 
 
+def _is_ctap_no_credentials(exc: Exception) -> bool:
+    """Return True ONLY when the authenticator explicitly reports CTAP2_ERR_NO_CREDENTIALS (0x2E)."""
+    if getattr(exc, "code", None) == 0x2E:
+        return True
+    cause = getattr(exc, "cause", None)
+    if getattr(cause, "code", None) == 0x2E:
+        return True
+    return False
+
+
+def _raise_if_pin_required_error(exc: Exception) -> None:
+    """Turn missing-PIN / UV-unavailable CTAP errors into a clear, actionable message."""
+    code = getattr(exc, "code", None)
+    cause = getattr(exc, "cause", None)
+    cause_code = getattr(cause, "code", None)
+    msg = f"{exc} {cause or ''}".lower()
+    if (
+        code == 0x31
+        or cause_code == 0x31
+        or "pin_not_set" in msg
+        or "pin not set" in msg
+        or ("user verification" in msg and ("not configured" in msg or "unavailable" in msg or "not supported" in msg))
+    ):
+        raise RuntimeError(
+            "YubiKey FIDO2 PIN (user verification) is REQUIRED so CTAP 2.1 always derives the same "
+            "hmac-secret key. Set a FIDO2 PIN first (e.g. via Yubico Authenticator or "
+            "`ykman fido access change-pin`) and retry."
+        ) from exc
+
+
 def _yubikey_fido2_create_credential(
     rp_id: str,
     label: str,
@@ -761,8 +795,10 @@ def _yubikey_fido2_create_credential(
     salt: Optional[bytes] = None,
     pin_cache: Optional[List[str]] = None,
 ) -> Tuple[bytes, Optional[bytes]]:
-    """Create a FIDO2 credential (discoverable/resident by default) with hmac-secret enabled.
+    """Create a FIDO2 credential (discoverable/resident by default) with hmac-secret & UV required.
 
+    Enforces `userVerification: "required"` so CTAP 2.1 authenticators always bind derivation to
+    `credRandomWithUV` (preventing silent key rotation if a PIN is added after initialization).
     Returns `(credential_id, mc_hmac_output1)` where `mc_hmac_output1` is populated when the
     authenticator supports CTAP 2.2 `hmac-secret-mc` and `salt` was provided.
     """
@@ -771,7 +807,7 @@ def _yubikey_fido2_create_credential(
     challenge = os.urandom(32)
     auth_sel: Dict[str, Any] = {
         "residentKey": "required" if resident else "discouraged",
-        "userVerification": "preferred",
+        "userVerification": "required",
     }
     if resident:
         auth_sel["requireResidentKey"] = True
@@ -791,7 +827,11 @@ def _yubikey_fido2_create_credential(
         "authenticatorSelection": auth_sel,
         "extensions": extensions,
     }
-    res = client.make_credential(options)
+    try:
+        res = client.make_credential(options)
+    except Exception as exc:
+        _raise_if_pin_required_error(exc)
+        raise
     if not _extract_hmac_created(res):
         raise RuntimeError("Connected FIDO2 authenticator did not enable hmac-secret extension")
     cred_id = _extract_created_credential_id(res)
@@ -807,7 +847,7 @@ def _yubikey_fido2_hmac_secret(
     label: Optional[str] = None,
     pin_cache: Optional[List[str]] = None,
 ) -> bytes:
-    """Fetch deterministic 32-byte HMAC-SHA-256 output from YubiKey FIDO2 hmac-secret.
+    """Fetch deterministic 32-byte HMAC-SHA-256 output from YubiKey FIDO2 hmac-secret (UV required).
 
     When `credential_id` is omitted, discovers the resident credential stored inside the YubiKey
     for `(rp_id, label)` — requiring ZERO local files on disk.
@@ -818,12 +858,16 @@ def _yubikey_fido2_hmac_secret(
     options: Dict[str, Any] = {
         "rpId": rp_id,
         "challenge": os.urandom(32),
-        "userVerification": "preferred",
+        "userVerification": "required",
         "extensions": {"hmacGetSecret": {"salt1": salt}},
     }
     if credential_id is not None:
         options["allowCredentials"] = [{"type": "public-key", "id": credential_id}]
-    selection = client.get_assertion(options)
+    try:
+        selection = client.get_assertion(options)
+    except Exception as exc:
+        _raise_if_pin_required_error(exc)
+        raise
     if credential_id is not None:
         assertion = selection.get_response(0)
     else:
@@ -842,31 +886,27 @@ def _yubikey_fido2_try_existing_secret(
     *,
     pin_cache: Optional[List[str]] = None,
 ) -> Optional[bytes]:
-    """Check whether a working hmac-secret resident credential for `(rp_id, label)` already exists."""
+    """Fail-closed check for an existing resident credential for `(rp_id, label)`.
+
+    Returns `None` ONLY when the authenticator positively reports CTAP2_ERR_NO_CREDENTIALS (0x2E)
+    or returns a valid assertion set containing only other labels (`LookupError`). Any parse failure,
+    missing hmac-secret extension output, PIN error, or other CTAP error fails CLOSED to prevent
+    accidental credential destruction without `--overwrite`.
+    """
     try:
         return _yubikey_fido2_hmac_secret(
             rp_id, salt, credential_id=None, label=label, pin_cache=pin_cache
         )
     except LookupError:
         return None
-    except RuntimeError as exc:
-        if "did not return a 32-byte hmac-secret output" in str(exc):
-            sys.stderr.write(
-                f"[YUBIKEY] Found incomplete credential for label {label!r} without hmac-secret; "
-                "replacing it cleanly...\n"
-            )
-            sys.stderr.flush()
-            return None
-        raise
     except Exception as exc:
-        # CTAP2_ERR_NO_CREDENTIALS (0x2E) or ClientError.DEVICE_INELIGIBLE means none exists yet
-        err_str = str(exc).lower()
-        if "no credentials" in err_str or "0x2e" in err_str or "ineligible" in err_str:
+        if _is_ctap_no_credentials(exc):
             return None
-        cause = getattr(exc, "cause", None)
-        if getattr(cause, "code", None) == 0x2E:
-            return None
-        raise
+        raise RuntimeError(
+            f"Refusing to initialize label {label!r}: could not positively confirm no credential exists "
+            f"({exc}). Fix the error above, or pass --overwrite ONLY if you intentionally want to "
+            "destroy and replace any existing resident credential for this label."
+        ) from exc
 
 
 def _read_yubikey_descriptor(path: str) -> Dict[str, Any]:
@@ -1466,6 +1506,13 @@ def _cmd_sign_action(args: argparse.Namespace) -> None:
             f"  call[{idx}] target={target} value={value} minPreCallGas={min_gas} "
             f"dataLen={len(data)} data=0x{data.hex()}\n"
         )
+        if len(data) > 0 and min_gas == 0:
+            sys.stderr.write(
+                f"  [WARN] call[{idx}] invokes contract calldata ({len(data)} B) with minPreCallGas=0. "
+                "If the target catches inner out-of-gas errors, an untrusted relayer could under-gas "
+                "execution and consume the proposal/nonce. Set a fork-sized minPreCallGas for "
+                "gas-sensitive contract calls.\n"
+            )
 
     sk, pk = _load_signer_credentials(args)
     out = _sign_and_format(sk, pk, digest, ctx, args.deterministic)

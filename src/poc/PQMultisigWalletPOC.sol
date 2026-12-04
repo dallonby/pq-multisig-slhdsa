@@ -23,6 +23,9 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     // =========================================================================
 
     uint8 public constant MAX_SIGNERS = 64;
+    /// @dev Caps single-tx `emergencyPause` proofs comfortably below EIP-7825's 16,777,216 tx gas cap
+    ///      (~770k gas per SLH-DSA-SHA2-128s proof => 16 proofs ~= 12.3M gas with fork headroom).
+    uint8 public constant MAX_PAUSE_THRESHOLD = 16;
     uint256 public constant MAX_BATCH_CALLS = 32;
     uint64 public constant MAX_EXECUTION_DELAY = 30 days;
     uint256 internal constant MAX_REVERT_BYTES = 1024;
@@ -132,7 +135,9 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint256 count = initialSigners_.length;
         if (count == 0 || count > MAX_SIGNERS) revert InvalidSignerSet();
         if (threshold_ == 0 || threshold_ > count) revert InvalidThreshold();
-        if (pauseThreshold_ == 0 || pauseThreshold_ > threshold_) revert InvalidPauseThreshold();
+        if (pauseThreshold_ == 0 || pauseThreshold_ > threshold_ || pauseThreshold_ > MAX_PAUSE_THRESHOLD) {
+            revert InvalidPauseThreshold();
+        }
         if (executionDelay_ > MAX_EXECUTION_DELAY) revert InvalidExecutionDelay();
 
         VERIFIER = verifier_;
@@ -523,7 +528,9 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     /// @notice Non-reverting EIP-1271 verification using canonical packed encoding:
     ///         `uint8(count) || (bytes32 pubKey || bytes sig[7856]) * count`
     function isValidSignature(bytes32 hash, bytes calldata signature) external view override returns (bytes4) {
-        if (paused) return EIP1271_INVALID;
+        // Reject EIP-1271 whenever paused OR a timelock (`executionDelay > 0`) is active so
+        // EIP-3009 (USDC transferWithAuthorization) / Permit2 calls can never bypass the timelock.
+        if (paused || executionDelay != 0) return EIP1271_INVALID;
         if (address(VERIFIER).codehash != VERIFIER_CODEHASH) return EIP1271_INVALID;
         uint8 req = threshold;
         uint256 expectedLen = 1 + uint256(req) * ERC1271_PROOF_STRIDE;
@@ -676,10 +683,17 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             ) {
                 revert InvalidAction();
             }
-        } else if (k == ProposalKind.SET_THRESHOLD || k == ProposalKind.SET_PAUSE_THRESHOLD) {
+        } else if (k == ProposalKind.SET_THRESHOLD) {
             if (
                 action.calls.length != 0 || action.signerA != 0 || action.signerB != 0 || action.param == 0
                     || action.param > MAX_SIGNERS
+            ) {
+                revert InvalidAction();
+            }
+        } else if (k == ProposalKind.SET_PAUSE_THRESHOLD) {
+            if (
+                action.calls.length != 0 || action.signerA != 0 || action.signerB != 0 || action.param == 0
+                    || action.param > MAX_PAUSE_THRESHOLD
             ) {
                 revert InvalidAction();
             }
@@ -860,7 +874,9 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     }
 
     function _setPauseThreshold(uint8 newPauseThreshold) internal {
-        if (newPauseThreshold == 0 || newPauseThreshold > threshold) revert InvalidPauseThreshold();
+        if (newPauseThreshold == 0 || newPauseThreshold > threshold || newPauseThreshold > MAX_PAUSE_THRESHOLD) {
+            revert InvalidPauseThreshold();
+        }
 
         uint8 oldPauseThreshold = pauseThreshold;
         pauseThreshold = newPauseThreshold;

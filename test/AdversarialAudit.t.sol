@@ -574,4 +574,127 @@ contract AdversarialAuditTest is Test {
         wallet.executeDirect(act, dl, proofs);
         assertEq(wallet.isValidSignature(msgHash, packed1271), bytes4(0xffffffff));
     }
+
+    /// @notice AUDIT-2026-12-04 #1: EIP-1271 MUST return 0xffffffff whenever `executionDelay != 0`
+    ///         so EIP-3009 (USDC transferWithAuthorization) / Permit2 cannot bypass a vault timelock.
+    function test_Audit_ERC1271_BlockedWhenExecutionDelayNonZero() public {
+        AuditSignerVerifier verifier = new AuditSignerVerifier();
+        bytes32 pk0 = sha256("erc1271-delay-pk0");
+        bytes32 pk1 = sha256("erc1271-delay-pk1");
+        bytes32[] memory keys = new bytes32[](2);
+        keys[0] = pk0;
+        keys[1] = pk1;
+
+        PQMultisigWalletOptimized optTimed = new PQMultisigWalletOptimized(verifier, keys, 2, 1, 1 days);
+        PQMultisigWalletPOC pocTimed = new PQMultisigWalletPOC(verifier, keys, 2, 1, 1 days);
+        _assertERC1271BlockedOnTimedWallet(optTimed, pk0, pk1);
+        _assertERC1271BlockedOnTimedWallet(pocTimed, pk0, pk1);
+
+        PQMultisigWalletOptimized optLive = new PQMultisigWalletOptimized(verifier, keys, 2, 1, 0);
+        PQMultisigWalletPOC pocLive = new PQMultisigWalletPOC(verifier, keys, 2, 1, 0);
+        _assertERC1271TracksExecutionDelayToggle(optLive, pk0, pk1);
+        _assertERC1271TracksExecutionDelayToggle(pocLive, pk0, pk1);
+    }
+
+    function _assertERC1271BlockedOnTimedWallet(IPQMultisigWallet w, bytes32 pk0, bytes32 pk1) internal view {
+        bytes32 msgHash = sha256("usdc-eip3009-transferWithAuthorization");
+        bytes32 dig = w.erc1271Digest(1, msgHash);
+        IPQMultisigWallet.SignerProof memory p0 = _proof(pk0, dig, "PQMultisig:v1:ERC1271");
+        IPQMultisigWallet.SignerProof memory p1 = _proof(pk1, dig, "PQMultisig:v1:ERC1271");
+        bytes memory packed = abi.encodePacked(uint8(2), p0.pubKey, p0.signature, p1.pubKey, p1.signature);
+        assertEq(w.isValidSignature(msgHash, packed), bytes4(0xffffffff));
+    }
+
+    function _assertERC1271TracksExecutionDelayToggle(IPQMultisigWallet w, bytes32 pk0, bytes32 pk1) internal {
+        bytes32 msgHash = sha256("permit2-order-hash");
+        bytes32 dig = w.erc1271Digest(1, msgHash);
+        IPQMultisigWallet.SignerProof memory p0 = _proof(pk0, dig, "PQMultisig:v1:ERC1271");
+        IPQMultisigWallet.SignerProof memory p1 = _proof(pk1, dig, "PQMultisig:v1:ERC1271");
+        bytes memory packed = abi.encodePacked(uint8(2), p0.pubKey, p0.signature, p1.pubKey, p1.signature);
+
+        // Allowed when executionDelay == 0
+        assertEq(w.isValidSignature(msgHash, packed), bytes4(0x1626ba7e));
+
+        // Enable a 1-second timelock via executeDirect -> EIP-1271 immediately invalidated
+        IPQMultisigWallet.CallSpec[] memory noCalls = new IPQMultisigWallet.CallSpec[](0);
+        IPQMultisigWallet.Action memory setDelay = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.SET_EXECUTION_DELAY, noCalls, bytes32(0), bytes32(0), 1
+        );
+        uint64 dl = uint64(block.timestamp + 1 days);
+        bytes32 dDig = w.directDigest(1, 0, w.hashAction(setDelay), dl);
+        IPQMultisigWallet.SignerProof[] memory dProofs = new IPQMultisigWallet.SignerProof[](2);
+        dProofs[0] = _proof(pk0, dDig, "PQMultisig:v1:Direct");
+        dProofs[1] = _proof(pk1, dDig, "PQMultisig:v1:Direct");
+        w.executeDirect(setDelay, dl, dProofs);
+
+        assertEq(w.executionDelay(), 1);
+        assertEq(w.isValidSignature(msgHash, packed), bytes4(0xffffffff));
+
+        // Reset executionDelay back to 0 via timelocked proposal -> EIP-1271 works again
+        IPQMultisigWallet.Action memory clearDelay = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.SET_EXECUTION_DELAY, noCalls, bytes32(0), bytes32(0), 0
+        );
+        bytes32 salt = sha256("clear-delay");
+        bytes32 pid = w.computeProposalId(1, w.hashAction(clearDelay), dl, salt);
+        bytes32 pDig = w.proposalDigest(1, pid, w.hashAction(clearDelay), dl);
+        w.propose(salt, clearDelay, dl, _proof(pk0, pDig, "PQMultisig:v1:Proposal"));
+        w.approve(pid, _proof(pk1, pDig, "PQMultisig:v1:Proposal"));
+        vm.warp(block.timestamp + 2);
+        w.executeProposal(pid, clearDelay);
+
+        assertEq(w.executionDelay(), 0);
+        assertEq(w.isValidSignature(msgHash, packed), bytes4(0x1626ba7e));
+    }
+
+    /// @notice AUDIT-2026-12-04 #2: `pauseThreshold` is capped at `MAX_PAUSE_THRESHOLD = 16`
+    ///         so atomic `emergencyPause` always fits cleanly below EIP-7825's 16,777,216 tx gas cap.
+    function test_Audit_PauseThresholdCappedAt16ForEIP7825() public {
+        AuditSignerVerifier verifier = new AuditSignerVerifier();
+        bytes32[] memory keys = new bytes32[](20);
+        for (uint256 i = 0; i < 20; ++i) {
+            keys[i] = sha256(abi.encodePacked("eip7825-signer-", i));
+        }
+
+        PQMultisigFactory factory = new PQMultisigFactory();
+        bytes32 salt = bytes32(uint256(7825));
+
+        vm.expectRevert(IPQMultisigWallet.InvalidPauseThreshold.selector);
+        new PQMultisigWalletOptimized(verifier, keys, 20, 17, 0);
+
+        vm.expectRevert(IPQMultisigWallet.InvalidPauseThreshold.selector);
+        new PQMultisigWalletPOC(verifier, keys, 20, 17, 0);
+
+        vm.expectRevert(IPQMultisigWallet.InvalidPauseThreshold.selector);
+        factory.predictAddress(verifier, keys, 20, 17, 0, salt);
+
+        vm.expectRevert(IPQMultisigWallet.InvalidPauseThreshold.selector);
+        factory.deployWallet(verifier, keys, 20, 17, 0, salt);
+
+        // 16 succeeds across factory, optimized, and POC
+        address predicted = factory.predictAddress(verifier, keys, 20, 16, 0, salt);
+        address deployed = factory.deployWallet(verifier, keys, 20, 16, 0, salt);
+        assertEq(deployed, predicted);
+        PQMultisigWalletOptimized wOpt = PQMultisigWalletOptimized(payable(deployed));
+        PQMultisigWalletPOC wPoc = new PQMultisigWalletPOC(verifier, keys, 20, 16, 0);
+        assertEq(wOpt.pauseThreshold(), 16);
+        assertEq(wPoc.pauseThreshold(), 16);
+
+        // Governance SET_PAUSE_THRESHOLD(17) rejected at validation time on both tiers
+        IPQMultisigWallet.CallSpec[] memory noCalls = new IPQMultisigWallet.CallSpec[](0);
+        IPQMultisigWallet.Action memory badPauseThresh = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.SET_PAUSE_THRESHOLD, noCalls, bytes32(0), bytes32(0), 17
+        );
+        uint64 dl = uint64(block.timestamp + 1 days);
+        bytes32 pidOpt = wOpt.computeProposalId(1, wOpt.hashAction(badPauseThresh), dl, salt);
+        IPQMultisigWallet.SignerProof memory pOpt =
+            _proof(keys[0], wOpt.proposalDigest(1, pidOpt, wOpt.hashAction(badPauseThresh), dl), "PQMultisig:v1:Proposal");
+        vm.expectRevert(IPQMultisigWallet.InvalidAction.selector);
+        wOpt.propose(salt, badPauseThresh, dl, pOpt);
+
+        bytes32 pidPoc = wPoc.computeProposalId(1, wPoc.hashAction(badPauseThresh), dl, salt);
+        IPQMultisigWallet.SignerProof memory pPoc =
+            _proof(keys[0], wPoc.proposalDigest(1, pidPoc, wPoc.hashAction(badPauseThresh), dl), "PQMultisig:v1:Proposal");
+        vm.expectRevert(IPQMultisigWallet.InvalidAction.selector);
+        wPoc.propose(salt, badPauseThresh, dl, pPoc);
+    }
 }
