@@ -759,34 +759,69 @@ def _select_resident_assertion_index(assertions: Sequence[Any], label: str) -> i
     )
 
 
-def _is_ctap_no_credentials(exc: Exception) -> bool:
-    """Return True ONLY when the authenticator explicitly reports CTAP2_ERR_NO_CREDENTIALS (0x2E)."""
-    if getattr(exc, "code", None) == 0x2E:
-        return True
-    cause = getattr(exc, "cause", None)
-    if getattr(cause, "code", None) == 0x2E:
-        return True
-    return False
-
-
-def _raise_if_pin_required_error(exc: Exception) -> None:
-    """Turn missing-PIN / UV-unavailable CTAP errors into a clear, actionable message."""
-    code = getattr(exc, "code", None)
+def _ctap_error_code(exc: Exception) -> Optional[int]:
+    """Extract raw CTAP2 error byte from either a CtapError or a wrapping ClientError."""
     cause = getattr(exc, "cause", None)
     cause_code = getattr(cause, "code", None)
+    if isinstance(cause_code, int):
+        return cause_code
+    code = getattr(exc, "code", None)
+    # Only treat exc.code as a CTAP2 byte when it isn't a ClientError.ERR enum (which wraps cause)
+    if cause is None and type(exc).__name__ == "CtapError" and isinstance(code, int):
+        return code
+    return None
+
+
+def _is_ctap_no_credentials(exc: Exception) -> bool:
+    """Return True ONLY when the authenticator explicitly reports CTAP2_ERR_NO_CREDENTIALS (0x2E)."""
+    return _ctap_error_code(exc) == 0x2E
+
+
+def _translate_fido2_error(exc: Exception) -> None:
+    """Translate common YubiKey / CTAP2 errors into clear, human-friendly messages."""
+    ctap_code = _ctap_error_code(exc)
+    exc_name = type(exc).__name__
+    cause = getattr(exc, "cause", None)
     msg = f"{exc} {cause or ''}".lower()
+
+    if ctap_code == 0x31 or "pin_invalid" in msg:
+        raise RuntimeError(
+            "Incorrect YubiKey FIDO2 PIN. Please retry with the right PIN "
+            "(note: 3 consecutive wrong attempts require unplugging/replugging; 8 locks FIDO2)."
+        ) from exc
+    if ctap_code == 0x34 or "pin_auth_blocked" in msg:
+        raise RuntimeError(
+            "YubiKey FIDO2 PIN temporarily blocked after too many wrong attempts. "
+            "Unplug and replug your YubiKey, then retry with the correct PIN."
+        ) from exc
+    if ctap_code == 0x32 or "pin_blocked" in msg:
+        raise RuntimeError(
+            "YubiKey FIDO2 PIN is permanently blocked after too many failed attempts. "
+            "FIDO2 on this YubiKey would need a factory reset (which wipes resident keys)."
+        ) from exc
+    if exc_name == "PinRequiredError":
+        raise RuntimeError("A YubiKey FIDO2 PIN is required (empty PIN entered). Please retry.") from exc
     if (
-        code == 0x31
-        or cause_code == 0x31
+        ctap_code == 0x35
         or "pin_not_set" in msg
         or "pin not set" in msg
         or ("user verification" in msg and ("not configured" in msg or "unavailable" in msg or "not supported" in msg))
     ):
         raise RuntimeError(
             "YubiKey FIDO2 PIN (user verification) is REQUIRED so CTAP 2.1 always derives the same "
-            "hmac-secret key. Set a FIDO2 PIN first (e.g. via Yubico Authenticator or "
+            "hmac-secret key. Set a FIDO2 PIN first (via Yubico Authenticator or "
             "`ykman fido access change-pin`) and retry."
         ) from exc
+    if ctap_code in (0x05, 0x2F, 0x3A) or "action_timeout" in msg or "user_action_timeout" in msg:
+        raise RuntimeError("Timed out waiting for you to touch your YubiKey. Please retry.") from exc
+    if ctap_code == 0x2D or "keepalive_cancel" in msg:
+        raise RuntimeError("YubiKey operation was cancelled.") from exc
+    if ctap_code == 0x28 or "key_store_full" in msg:
+        raise RuntimeError(
+            "YubiKey resident credential storage is full. Free a slot in Yubico Authenticator and retry."
+        ) from exc
+    if ctap_code in (0x3C, 0x3F) or "uv_blocked" in msg or "uv_invalid" in msg:
+        raise RuntimeError("YubiKey user verification failed or is temporarily blocked. Retry or use PIN.") from exc
 
 
 def _yubikey_fido2_create_credential(
@@ -832,7 +867,9 @@ def _yubikey_fido2_create_credential(
     try:
         res = client.make_credential(options)
     except Exception as exc:
-        _raise_if_pin_required_error(exc)
+        if pin_cache is not None:
+            pin_cache.clear()
+        _translate_fido2_error(exc)
         raise
     if not _extract_hmac_created(res):
         raise RuntimeError("Connected FIDO2 authenticator did not enable hmac-secret extension")
@@ -868,7 +905,10 @@ def _yubikey_fido2_hmac_secret(
     try:
         selection = client.get_assertion(options)
     except Exception as exc:
-        _raise_if_pin_required_error(exc)
+        if pin_cache is not None:
+            pin_cache.clear()
+        if not _is_ctap_no_credentials(exc):
+            _translate_fido2_error(exc)
         raise
     if credential_id is not None:
         assertion = selection.get_response(0)
@@ -1992,7 +2032,26 @@ def main() -> None:
     p_pk.set_defaults(func=_cmd_pack_erc1271)
 
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nAborted.\n")
+        sys.exit(130)
+    except (ValueError, RuntimeError, LookupError, FileNotFoundError, PermissionError, json.JSONDecodeError) as exc:
+        if os.environ.get("PQ_DEBUG") == "1":
+            raise
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(1)
+    except Exception as exc:
+        if os.environ.get("PQ_DEBUG") == "1":
+            raise
+        try:
+            _translate_fido2_error(exc)
+        except RuntimeError as translated:
+            sys.stderr.write(f"Error: {translated}\n")
+            sys.exit(1)
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
