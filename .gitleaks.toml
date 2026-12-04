@@ -4,6 +4,14 @@ title = "PQMultisig SLH-DSA Gitleaks Configuration"
 # Inherit the complete built-in Gitleaks ruleset (AWS, GitHub, GCP, PEM keys, API tokens, etc.)
 useDefault = true
 
+[allowlist]
+description = "Exclude third-party git submodules and build outputs"
+paths = [
+  '''^lib/''',
+  '''^out/''',
+  '''^cache/''',
+]
+
 [[rules]]
 id = "slh-dsa-secret-key"
 description = "SLH-DSA-SHA2-128s secret key or seed material (FIPS 205 SK / skSeed / skPrf)"
