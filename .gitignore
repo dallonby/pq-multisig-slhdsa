@@ -1,0 +1,23 @@
+# Foundry build artifacts & caches
+out/
+cache/
+broadcast/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Secrets & local keyfiles (NEVER commit)
+.env
+.env.*
+*.key
+*.pem
+signer*.json
+keypair*.json

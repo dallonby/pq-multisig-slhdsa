@@ -1,0 +1,26 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "solar:0.3.1"
+optimizer = true
+optimizer_runs = 1000000
+evm_version = "cancun"
+ffi = false
+fs_permissions = [{ access = "read", path = "./test/vectors" }]
+
+[fuzz]
+runs = 256
+max_test_rejects = 65536
+
+[invariant]
+runs = 128
+depth = 32
+fail_on_revert = false
+
+[profile.solc]
+solc = "0.8.28"
+via_ir = true
+optimizer = true
+optimizer_runs = 1000000
+evm_version = "cancun"
