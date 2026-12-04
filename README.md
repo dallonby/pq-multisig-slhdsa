@@ -30,6 +30,20 @@ Built in **two 100% ABI-, event-, error-, digest-, and invariant-identical tiers
 
 ---
 
+## Canonical Deployments (Shared, Stateless, Immutable — Skip Step 2!)
+
+Both `SLHDSASha2_128sOptimized` and `PQMultisigFactory` are **100% stateless, immutable, ownerless** singletons deployed via deterministic `CREATE2` (`salt = bytes32(0)` via `0x4e59b44847b379578588920cA78FbF26c0B4956C`, compiled with `solc 0.8.39 --via-ir`). Users on deployed networks can verify the bytecode & `VERIFIER_CODEHASH` and go straight to **Step 3 (`deployWallet`)**:
+
+| Network | Chain ID | `SLHDSASha2_128sOptimized` (`VERIFIER`) | `PQMultisigFactory` (`FACTORY`) | Verification |
+|---|---:|---|---|---|
+| **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5) | [Sourcify Exact Match (Verifier)](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Sourcify Exact Match (Factory)](https://repo.sourcify.dev/8453/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5) |
+
+- **Canonical `VERIFIER_CODEHASH` (`solc 0.8.39 --via-ir`)**: `0xdf6137ce4331c57999b1e67172199fa41beb0e4e537c60ea8904829e13d46ac2`
+- **Canonical `FACTORY` codehash (`solc 0.8.39 --via-ir`)**: `0x94ae6a562835dc45282125aa444a13c6ee1da5d2f9ffc728b98c0a1767cfacd5`
+- Running `FOUNDRY_PROFILE=solc forge script script/Deploy.s.sol:DeployPQMultisig --broadcast` on any other EVM chain (Ethereum Mainnet, Arbitrum, Optimism, etc.) deploys to the **exact same two addresses**.
+
+---
+
 ## YubiKey Hardware-Backed Post-Quantum Signing (Zero Secret Key on Disk)
 
 Current YubiKeys do not execute FIPS 205 `SLH-DSA` inside their secure element — **but `tools/pq_multisig_cli.py` uses your YubiKey as a hardware-backed post-quantum key derivation engine so your SLH-DSA `secretKey` NEVER touches disk.**
@@ -112,20 +126,25 @@ python3 -O tools/pq_multisig_cli.py keygen --out signer2.json
 
 Record the three 32-byte public keys as `PK0`, `PK1`, `PK2` (and verify any YubiKey descriptor anytime with `python3 -O tools/pq_multisig_cli.py yubikey-pubkey --yubikey signer0.yk.json`).
 
-#### Step 2 — Deploy the Shared Verifier & Factory (Once per Chain)
+#### Step 2 — Set the Shared Verifier & Factory (Skip Deployment on Base!)
 
-Use a Foundry encrypted keystore (`cast wallet import relayer --interactive`) — never paste raw private keys into your shell:
+On **Base Mainnet**, use the canonical shared singletons directly:
 
 ```bash
-export RPC_URL="https://..."
-
-forge script script/Deploy.s.sol:DeployPQMultisig \
-  --rpc-url "$RPC_URL" \
-  --account relayer \
-  --broadcast
+export RPC_URL="https://mainnet.base.org"
+export VERIFIER="0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A"
+export FACTORY="0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5"
 ```
 
-Save the printed `VERIFIER` (`SLHDSASha2_128sOptimized`) and `FACTORY` (`PQMultisigFactory`) addresses.
+On any other chain without a canonical deployment yet, deploy them once with deterministic `CREATE2` using a Foundry encrypted keystore (`cast wallet import relayer --interactive`) — never paste raw private keys into your shell:
+
+```bash
+FOUNDRY_PROFILE=solc forge script script/Deploy.s.sol:DeployPQMultisig \
+  --rpc-url "$RPC_URL" \
+  --account relayer \
+  --broadcast \
+  --verify --verifier sourcify
+```
 
 #### Step 3 — Deploy Your Immutable 2-of-3 Vault
 
