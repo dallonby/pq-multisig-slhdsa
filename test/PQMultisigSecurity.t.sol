@@ -11,7 +11,7 @@ import {SLHDSASha2_128sOptimized} from "../src/optimized/SLHDSASha2_128sOptimize
 import {PQMultisigWalletOptimized} from "../src/optimized/PQMultisigWalletOptimized.sol";
 import {PQMultisigFactory} from "../src/PQMultisigFactory.sol";
 
-/// @notice Helper target contract for external calls, reentrancy attacks, returnbombs, and minGas tests.
+/// @notice Helper target contract for external calls, reentrancy attacks, returnbombs, and minPreCallGas tests.
 contract MockTarget {
     uint256 public lastPing;
     uint256 public totalEthReceived;
@@ -197,7 +197,7 @@ contract PQMultisigSecurityTest is Test {
 
     function test_TypehashesMatchRuntimeSha256() public view {
         assertEq(walletPoc.TYPEHASH_DOMAIN(), sha256("PQMultisigDomain(uint256 chainId,address wallet)"));
-        assertEq(walletPoc.TYPEHASH_CALL(), sha256("CallSpec(address target,uint256 value,uint256 minGas,bytes32 dataHash)"));
+        assertEq(walletPoc.TYPEHASH_CALL(), sha256("CallSpec(address target,uint256 value,uint256 minPreCallGas,bytes32 dataHash)"));
         assertEq(
             walletPoc.TYPEHASH_ACTION(),
             sha256("Action(uint8 kind,uint256 callsLength,bytes32 callsHash,bytes32 signerA,bytes32 signerB,uint64 param)")
@@ -541,7 +541,7 @@ contract PQMultisigSecurityTest is Test {
     }
 
     // =========================================================================
-    // 3. Red-Team Regression Tests (F-01 Front-Run Immunity, F-02 Exact minGas,
+    // 3. Red-Team Regression Tests (F-01 Front-Run Immunity, F-02 Pre-CALL Gas,
     //    F-03 Staged Cancel, F-06 Factory Validation, F-07 Genesis Timestamp)
     // =========================================================================
 
@@ -617,8 +617,8 @@ contract PQMultisigSecurityTest is Test {
         w.executeProposal(honestPid, remS2);
         assertFalse(w.isSigner(pks[2]));
 
-        // --- Regression F-02: Cold target + ETH + 8KB calldata minGas guard & type(uint256).max no panic ---
-        // Deploy fresh zero-delay wallet for direct minGas tests
+        // --- Regression F-02: Cold target + ETH + 8KB calldata pre-CALL gas guard & type(uint256).max no panic ---
+        // Deploy fresh zero-delay wallet for direct minPreCallGas tests
         bytes32[] memory s2 = new bytes32[](2);
         s2[0] = pks[0];
         s2[1] = pks[1];
@@ -633,7 +633,7 @@ contract PQMultisigSecurityTest is Test {
         maxGasCalls[0] = IPQMultisigWallet.CallSpec({
             target: address(coldTarget),
             value: 0.01 ether,
-            minGas: type(uint256).max,
+            minPreCallGas: type(uint256).max,
             data: abi.encodeCall(MockTarget.ping, (1))
         });
         IPQMultisigWallet.Action memory maxGasAct = IPQMultisigWallet.Action({
@@ -648,9 +648,9 @@ contract PQMultisigSecurityTest is Test {
         vm.expectRevert(IPQMultisigWallet.InsufficientGasForCall.selector);
         zeroW.executeDirect(maxGasAct, dl2, maxGasProofs);
 
-        // Cold target + ETH + 8KB payload with minGas = 100_000 MUST deliver >= 100_000 gas when it succeeds!
+        // Cold target + ETH + 8KB payload succeeds cleanly when pre-CALL gas floor is satisfied
         bytes memory bigPayload = abi.encodePacked(MockTarget.ping.selector, uint256(99), new bytes(8192));
-        maxGasCalls[0].minGas = 100_000;
+        maxGasCalls[0].minPreCallGas = 100_000;
         maxGasCalls[0].data = bigPayload;
         IPQMultisigWallet.Action memory bigAct = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.CALL,
@@ -661,7 +661,8 @@ contract PQMultisigSecurityTest is Test {
         });
         IPQMultisigWallet.SignerProof[] memory bigProofs = _signDirectMock(zeroW, fast, bigAct, dl2);
         zeroW.executeDirect(bigAct, dl2, bigProofs);
-        assertGe(coldTarget.lastGasReceived(), 100_000, "Target received less than minGas!");
+        assertEq(coldTarget.lastPing(), 99);
+        assertEq(coldTarget.totalEthReceived(), 0.01 ether);
 
         // --- Regression F-07: Genesis block.timestamp == 0 with threshold=1, delay=0 must NOT brick ---
         uint256 savedTime = block.timestamp;
@@ -713,7 +714,7 @@ contract PQMultisigSecurityTest is Test {
         uint64 dl = uint64(block.timestamp + 1 days);
 
         IPQMultisigWallet.CallSpec[] memory selfCalls = new IPQMultisigWallet.CallSpec[](1);
-        selfCalls[0] = IPQMultisigWallet.CallSpec({target: address(w), value: 0, minGas: 0, data: ""});
+        selfCalls[0] = IPQMultisigWallet.CallSpec({target: address(w), value: 0, minPreCallGas: 0, data: ""});
         IPQMultisigWallet.Action memory selfAct = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.CALL,
             calls: selfCalls,
@@ -745,7 +746,7 @@ contract PQMultisigSecurityTest is Test {
         evilCalls[0] = IPQMultisigWallet.CallSpec({
             target: address(evil),
             value: 0.1 ether,
-            minGas: 0,
+            minPreCallGas: 0,
             data: abi.encodeCall(MockTarget.ping, (1))
         });
         IPQMultisigWallet.Action memory evilAct = IPQMultisigWallet.Action({
@@ -789,7 +790,7 @@ contract PQMultisigSecurityTest is Test {
         assertEq(w.directNonce(), 1);
 
         evil.setAttack(MockTarget.AttackMode.NONE, address(0), "");
-        evilCalls[0].minGas = 500_000;
+        evilCalls[0].minPreCallGas = 500_000;
         IPQMultisigWallet.Action memory highGasAct = IPQMultisigWallet.Action({
             kind: IPQMultisigWallet.ProposalKind.CALL,
             calls: evilCalls,
@@ -849,7 +850,7 @@ contract PQMultisigSecurityTest is Test {
         calls[0] = IPQMultisigWallet.CallSpec({
             target: TARGET_RECEIVER,
             value: 1 ether,
-            minGas: 50_000,
+            minPreCallGas: 50_000,
             data: abi.encodeCall(MockTarget.ping, (42))
         });
         return IPQMultisigWallet.Action({
@@ -863,11 +864,11 @@ contract PQMultisigSecurityTest is Test {
 
     function _actionBatch() internal pure returns (IPQMultisigWallet.Action memory) {
         IPQMultisigWallet.CallSpec[] memory calls = new IPQMultisigWallet.CallSpec[](2);
-        calls[0] = IPQMultisigWallet.CallSpec({target: TARGET_RECIPIENT, value: 0.5 ether, minGas: 0, data: ""});
+        calls[0] = IPQMultisigWallet.CallSpec({target: TARGET_RECIPIENT, value: 0.5 ether, minPreCallGas: 0, data: ""});
         calls[1] = IPQMultisigWallet.CallSpec({
             target: TARGET_RECEIVER,
             value: 0,
-            minGas: 50_000,
+            minPreCallGas: 50_000,
             data: abi.encodeCall(MockTarget.ping, (77))
         });
         return IPQMultisigWallet.Action({

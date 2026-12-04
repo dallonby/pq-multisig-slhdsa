@@ -50,11 +50,11 @@ contract AuditGasSink {
 }
 
 /// @notice Adversarial security regression suite covering BOTH POC and Optimized wallets:
-///         - Fork-agnostic `minGas` guard (zero hardcoded opcode gas prices; dynamic
-///           post-`calldatacopy` and post-target/EIP-7702 warming before `gas() < minGas`)
+///         - Fork-agnostic `minPreCallGas` guard (zero hardcoded opcode gas prices; dynamic
+///           post-`calldatacopy` and post-target/EIP-7702 warming before `gas() < minPreCallGas`)
 ///         - Single-signer front-run immunity via content-addressed `bytes32 proposalId`
 ///         - Large-call `hashAction` memory safety and dirty upper-address-bit handling
-///         - Verifier boundary rejection
+///         - Verifier boundary rejection, EIP-7702 verifier blocking & `VERIFIER_CODEHASH` pinning
 contract AdversarialAuditTest is Test {
     function _proof(bytes32 pk, bytes32 digest, bytes memory ctx)
         internal
@@ -511,5 +511,67 @@ contract AdversarialAuditTest is Test {
         dualInvalid[2] = bytes32(uint256(1));
         vm.expectRevert(IPQMultisigWallet.ZeroPubKey.selector);
         factory.predictAddress(verifier, dualInvalid, 1, 1, 0, bytes32(0));
+    }
+
+    /// @notice CSO Re-Audit HIGH regression:
+    ///         1. Both wallet constructors AND PQMultisigFactory strictly reject EIP-7702 (`0xef0100`)
+    ///            and any future `0xef01xx` delegated verifier designators at deployment/prediction.
+    ///         2. Even if a deployed verifier's codehash ever mutated post-deployment (designator-agnostic),
+    ///            immutable `VERIFIER_CODEHASH` pinning fails closed (`InvalidVerifier` on mutating flows,
+    ///            `0xffffffff` on EIP-1271 `isValidSignature`).
+    function test_VerifierRejectsEip7702AndPinsCodehash_BothWalletsAndFactory() public {
+        SLHDSASha2_128sOptimized honest = new SLHDSASha2_128sOptimized();
+        PQMultisigFactory factory = new PQMultisigFactory();
+        bytes32[] memory keys = new bytes32[](1);
+        keys[0] = bytes32(uint256(1));
+
+        // 1. Reject EIP-7702 (`0xef0100 || delegate`) in both wallet constructors & Factory
+        address eip7702Verifier = makeAddr("eip7702-verifier-eoa");
+        vm.etch(eip7702Verifier, abi.encodePacked(bytes3(0xef0100), address(honest)));
+
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        new PQMultisigWalletOptimized(ISLHDSAVerifier(eip7702Verifier), keys, 1, 1, 0);
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        new PQMultisigWalletPOC(ISLHDSAVerifier(eip7702Verifier), keys, 1, 1, 0);
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        factory.predictAddress(ISLHDSAVerifier(eip7702Verifier), keys, 1, 1, 0, bytes32(0));
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        factory.deployWallet(ISLHDSAVerifier(eip7702Verifier), keys, 1, 1, 0, bytes32(0));
+
+        // 2. Runtime VERIFIER_CODEHASH fail-closed pinning (designator-agnostic)
+        AuditSignerVerifier vOpt = new AuditSignerVerifier();
+        AuditSignerVerifier vPoc = new AuditSignerVerifier();
+        PQMultisigWalletOptimized wOpt = new PQMultisigWalletOptimized(vOpt, keys, 1, 1, 0);
+        PQMultisigWalletPOC wPoc = new PQMultisigWalletPOC(vPoc, keys, 1, 1, 0);
+        assertEq(wOpt.VERIFIER_CODEHASH(), address(vOpt).codehash);
+        assertEq(wPoc.VERIFIER_CODEHASH(), address(vPoc).codehash);
+
+        _verifyCodehashMutationFailsClosed(wOpt, address(vOpt), keys[0]);
+        _verifyCodehashMutationFailsClosed(wPoc, address(vPoc), keys[0]);
+    }
+
+    function _verifyCodehashMutationFailsClosed(IPQMultisigWallet wallet, address verifierAddr, bytes32 pk) internal {
+        IPQMultisigWallet.CallSpec[] memory noCalls = new IPQMultisigWallet.CallSpec[](0);
+        IPQMultisigWallet.Action memory act = IPQMultisigWallet.Action(
+            IPQMultisigWallet.ProposalKind.SET_EXECUTION_DELAY, noCalls, bytes32(0), bytes32(0), 60
+        );
+        uint64 dl = uint64(block.timestamp + 1 days);
+        bytes32 dig = wallet.directDigest(1, 0, wallet.hashAction(act), dl);
+        IPQMultisigWallet.SignerProof[] memory proofs = new IPQMultisigWallet.SignerProof[](1);
+        proofs[0] = _proof(pk, dig, "PQMultisig:v1:Direct");
+
+        bytes32 msgHash = sha256("erc1271-test");
+        bytes32 d1271 = wallet.erc1271Digest(1, msgHash);
+        IPQMultisigWallet.SignerProof memory p1271 = _proof(pk, d1271, "PQMultisig:v1:ERC1271");
+        bytes memory packed1271 = abi.encodePacked(uint8(1), p1271.pubKey, p1271.signature);
+        assertEq(wallet.isValidSignature(msgHash, packed1271), bytes4(0x1626ba7e));
+
+        // Simulate post-deployment verifier bytecode mutation (e.g., hypothetical future delegation swap)
+        vm.etch(verifierAddr, hex"600160005260206000f3"); // always returns true
+
+        // Mutating verification strictly reverts InvalidVerifier(); EIP-1271 strictly returns 0xffffffff!
+        vm.expectRevert(IPQMultisigWallet.InvalidVerifier.selector);
+        wallet.executeDirect(act, dl, proofs);
+        assertEq(wallet.isValidSignature(msgHash, packed1271), bytes4(0xffffffff));
     }
 }

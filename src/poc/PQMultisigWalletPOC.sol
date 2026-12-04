@@ -12,8 +12,10 @@ import {ISLHDSAVerifier} from "../interfaces/ISLHDSAVerifier.sol";
 ///        eliminates single-signer `nextProposalId` front-running DoS on timelocked vaults.
 ///      - Staged `approveCancel` / `approveCancelBatch` scales proposal cancellation up to 64-of-64.
 ///      - Explicit `quorumReached` flag eliminates `readyAt == 0` genesis-timestamp edge cases.
-///      - Fork-agnostic post-`calldatacopy`, post-account-warming `minGas` guard with zero
-///        hardcoded opcode gas prices (safe across Glamsterdam EIP-8037/8038/7904/2780 & L2s).
+///      - Fork-agnostic post-`calldatacopy`, post-account-warming `minPreCallGas` pre-`CALL` guard
+///        with zero hardcoded opcode gas prices (safe across Glamsterdam & L2s).
+///      - Verifier root-of-trust pinning: rejects `0xef01` delegation designators (EIP-7702) at
+///        deployment and verifies immutable `VERIFIER_CODEHASH` before every verification.
 ///      - Full `Action` emitted in `ProposalCreated` / `DirectExecuted` for watchtower integrity.
 contract PQMultisigWalletPOC is IPQMultisigWallet {
     // =========================================================================
@@ -43,7 +45,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     bytes32 public constant TYPEHASH_DOMAIN =
         0xf49194ed873ea59b1995bdf082fa7cc9360c992f4807e1416ff0cc08489e7814;
     bytes32 public constant TYPEHASH_CALL =
-        0x7231e203ab2cec3850c475349b59282eeae2bad494db205edbeca5c9c222e3bc;
+        0xfd7a344b28bc555395f04ba940d03734ccb92d161bf26683ba08c2608a6a8e4c;
     bytes32 public constant TYPEHASH_ACTION =
         0x642bcde8682258fb50c77cfb781600b20a33180d75c7a79d3827b4e83cfd2de3;
     bytes32 public constant TYPEHASH_PROPOSAL_ID =
@@ -64,6 +66,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     // =========================================================================
 
     ISLHDSAVerifier public immutable override VERIFIER;
+    bytes32 public immutable override VERIFIER_CODEHASH;
 
     // =========================================================================
     // State Variables
@@ -112,9 +115,20 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint8 pauseThreshold_,
         uint64 executionDelay_
     ) {
-        if (address(verifier_) == address(0) || address(verifier_).code.length == 0) {
-            revert InvalidVerifier();
+        address v = address(verifier_);
+        if (v == address(0)) revert InvalidVerifier();
+        uint256 codeLen;
+        uint256 prefix2;
+        assembly ("memory-safe") {
+            codeLen := extcodesize(v)
+            if gt(codeLen, 1) {
+                extcodecopy(v, 0x00, 0, 2)
+                prefix2 := shr(240, mload(0x00))
+            }
         }
+        // Reject codeless addresses and EIP-7702 / 0xef01xx delegation designators so an ECDSA key
+        // can never silently repoint the post-quantum verifier.
+        if (codeLen == 0 || prefix2 == 0xef01) revert InvalidVerifier();
         uint256 count = initialSigners_.length;
         if (count == 0 || count > MAX_SIGNERS) revert InvalidSignerSet();
         if (threshold_ == 0 || threshold_ > count) revert InvalidThreshold();
@@ -122,6 +136,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (executionDelay_ > MAX_EXECUTION_DELAY) revert InvalidExecutionDelay();
 
         VERIFIER = verifier_;
+        VERIFIER_CODEHASH = v.codehash;
         signerEpoch = 1;
         threshold = threshold_;
         pauseThreshold = pauseThreshold_;
@@ -229,7 +244,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         bytes memory callHashes = new bytes(len * 32);
         for (uint256 i = 0; i < len; ++i) {
             CallSpec calldata c = action.calls[i];
-            bytes32 ch = sha256(abi.encode(TYPEHASH_CALL, c.target, c.value, c.minGas, sha256(c.data)));
+            bytes32 ch = sha256(abi.encode(TYPEHASH_CALL, c.target, c.value, c.minPreCallGas, sha256(c.data)));
             for (uint256 b = 0; b < 32; ++b) {
                 callHashes[i * 32 + b] = ch[b];
             }
@@ -340,6 +355,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (sp1 == 0) revert SignerNotActive();
 
         bytes32 digest = proposalDigest(epoch, proposalId, actionHash, deadline);
+        _assertVerifierIntegrity();
         if (!VERIFIER.verifyDigest32(proposerProof.pubKey, digest, CTX_PROPOSAL, proposerProof.signature)) {
             revert InvalidSignature();
         }
@@ -382,6 +398,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (len == 0) revert InvalidProofCount();
         ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = proposalDigest(p.epoch, proposalId, p.actionHash, p.deadline);
+        _assertVerifierIntegrity();
         uint64 initialMask = p.approvalMask;
         uint64 batchSeen = 0;
         uint256 applied = 0;
@@ -426,6 +443,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         if (len == 0) revert InvalidProofCount();
         ProposalView storage p = _loadActiveProposal(proposalId);
         bytes32 digest = cancelDigest(p.epoch, proposalId);
+        _assertVerifierIntegrity();
         uint64 initialMask = p.cancelMask;
         uint64 batchSeen = 0;
         uint256 applied = 0;
@@ -506,6 +524,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     ///         `uint8(count) || (bytes32 pubKey || bytes sig[7856]) * count`
     function isValidSignature(bytes32 hash, bytes calldata signature) external view override returns (bytes4) {
         if (paused) return EIP1271_INVALID;
+        if (address(VERIFIER).codehash != VERIFIER_CODEHASH) return EIP1271_INVALID;
         uint8 req = threshold;
         uint256 expectedLen = 1 + uint256(req) * ERC1271_PROOF_STRIDE;
         if (signature.length != expectedLen) return EIP1271_INVALID;
@@ -554,6 +573,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint64 bit = uint64(1) << uint64(sp1 - 1);
         if ((p.approvalMask & bit) != 0) revert AlreadyApproved();
 
+        _assertVerifierIntegrity();
         if (!VERIFIER.verifyDigest32(proof.pubKey, digest, CTX_PROPOSAL, proof.signature)) {
             revert InvalidSignature();
         }
@@ -584,6 +604,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         uint64 bit = uint64(1) << uint64(sp1 - 1);
         if ((p.cancelMask & bit) != 0) revert AlreadyApprovedCancel();
 
+        _assertVerifierIntegrity();
         if (!VERIFIER.verifyDigest32(proof.pubKey, digest, CTX_CANCEL, proof.signature)) {
             revert InvalidSignature();
         }
@@ -607,6 +628,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
         SignerProof[] calldata proofs
     ) internal view {
         if (proofs.length != required) revert InvalidProofCount();
+        _assertVerifierIntegrity();
         uint64 seenMask = 0;
 
         for (uint256 i = 0; i < required; ++i) {
@@ -622,6 +644,10 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
                 revert InvalidSignature();
             }
         }
+    }
+
+    function _assertVerifierIntegrity() internal view {
+        if (address(VERIFIER).codehash != VERIFIER_CODEHASH) revert InvalidVerifier();
     }
 
     function _validateAction(Action calldata action) internal view {
@@ -714,16 +740,16 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
     }
 
     function _executeExternalCall(uint256 callIndex, CallSpec calldata c) internal {
-        // Fork-agnostic minGas guard (zero hardcoded opcode gas prices):
+        // Fork-agnostic pre-CALL gas guard (zero hardcoded opcode gas prices):
         // 1. Copy calldata to memory first so memory expansion & copy costs are paid under the
         //    active fork's gas schedule.
-        // 2. If minGas > 0, dynamically warm `target` (and any EIP-7702 23-byte delegation target)
-        //    so cold account-access costs (EIP-2929, Glamsterdam EIP-8038, etc.) are paid before
-        //    reading gas().
-        // 3. Enforce `gas() >= minGas` right at the warmed CALL site with zero integer overflow.
+        // 2. If minPreCallGas > 0, dynamically warm `target` (and any EIP-7702 23-byte delegation
+        //    target) so cold account-access costs (EIP-2929, Glamsterdam EIP-8038, etc.) are paid
+        //    before reading gas().
+        // 3. Enforce `gas() >= minPreCallGas` right at the warmed CALL site with zero overflow.
         address target = c.target;
         uint256 value = c.value;
-        uint256 minGas = c.minGas;
+        uint256 minPreCallGas = c.minPreCallGas;
         bytes calldata data = c.data;
 
         bool insufficientGas;
@@ -734,7 +760,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
             let ptr := mload(0x40)
             calldatacopy(ptr, data.offset, data.length)
 
-            if gt(minGas, 0) {
+            if gt(minPreCallGas, 0) {
                 let sz := extcodesize(target)
                 if eq(sz, 23) {
                     extcodecopy(target, 0x00, 0, 23)
@@ -751,7 +777,7 @@ contract PQMultisigWalletPOC is IPQMultisigWallet {
                         }
                     }
                 }
-                if lt(gas(), minGas) {
+                if lt(gas(), minPreCallGas) {
                     insufficientGas := 1
                 }
             }

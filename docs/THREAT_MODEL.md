@@ -8,9 +8,9 @@ This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wa
    - `ecrecover` is completely absent from the codebase.
    - `msg.sender` has **zero** authorization or authentication power. Any untrusted relayer may pay gas to broadcast signed payloads.
    - Even proposal creation (`propose`) requires a valid SLH-DSA signature from an active signer, preventing unauthenticated storage spam and DoS.
-2. **Minimal Trusted Computing Base (Immutable Vault)**:
+2. **Minimal Trusted Computing Base (Immutable Vault & Pinned Verifier)**:
    - No proxy pattern, no upgradeability, no `delegatecall`, no `selfdestruct`, no arbitrary `fallback` forwarding, no external module hooks.
-   - The SLH-DSA verifier address (`VERIFIER`) is `immutable` and verified to have non-empty runtime code at construction.
+   - `VERIFIER` is `immutable`, rejects codeless addresses and `0xef01` delegation designators (EIP-7702 and `0xef01xx` revisions) at construction and in `PQMultisigFactory`, and pins `VERIFIER_CODEHASH = address(VERIFIER).codehash` verified before every signature check (designator-agnostic fail-closed protection against any post-deployment verifier bytecode mutation).
 3. **Content-Addressed Proposals (`bytes32 proposalId`) + Idempotent `propose`**:
    - Eliminates single-signer sequential counter front-running DoS on timelocked wallets:
      `proposalId = sha256(abi.encode(TYPEHASH_PROPOSAL_ID, domainSeparator(), epoch, actionHash, deadline, salt))`
@@ -38,7 +38,7 @@ This project implements a **standalone, zero-ECDSA, post-quantum EVM multisig wa
 8. **EVM & Relayer Execution Hardening**:
    - Strict Checks-Effects-Interactions (CEI) + storage reentrancy lock (`_config` lock byte re-read post-body).
    - **All-or-nothing atomicity**: any failed subcall reverts the entire transaction.
-   - **Fork-agnostic `minGas` guard (Glamsterdam-ready, zero hardcoded opcode prices)**: copies calldata to memory (`calldatacopy`) and dynamically warms `target` (`extcodesize`, plus EIP-7702 23-byte delegation targets) **before** enforcing `gas() >= minGas` with zero integer overflow. No fork-specific opcode prices (`2,600`, `9,000`, `25,000`, etc.) or EIP-150 ratios are baked into immutable bytecode, keeping deployments resilient across Glamsterdam (`EIP-8037`, `EIP-8038`, `EIP-7904`, `EIP-2780`), future EVM forks, and L2s. Signers size `CallSpec.minGas` at signing time for the live chain/fork.
+   - **Fork-agnostic `minPreCallGas` pre-`CALL` guard (Glamsterdam-ready, zero hardcoded opcode prices)**: copies calldata to memory (`calldatacopy`) and dynamically warms `target` (`extcodesize`, plus EIP-7702 23-byte delegation targets) **before** enforcing `gas() >= minPreCallGas` with zero integer overflow. This is explicitly a **warmed pre-`CALL` execution gas floor** (not a callee-entry guarantee, since active-fork `CALL` base/value/state-creation charges and EIP-150 forwarding apply inside `CALL`). Zero fork-specific opcode prices (`2,600`, `9,000`, `25,000`, etc.) or EIP-150 ratios are baked into immutable bytecode, keeping deployments resilient across Glamsterdam (`EIP-8037`, `EIP-8038`, `EIP-7904`, `EIP-2780`), future EVM forks, and L2s. Signers size `CallSpec.minPreCallGas` at signing time for the live chain/fork.
    - **Explicit `quorumReached` flag**: eliminates `readyAt == 0` sentinel collision at `block.timestamp == 0`.
    - **Returnbomb defense**: discards unbounded success returndata (`retSize = 0`) and caps bubbled revert data to `MAX_REVERT_BYTES = 1024`.
    - **Verifier OOG safety**: malformed inputs return `false` without reverting; SHA-256 precompile or verifier `staticcall` failure (OOG) strictly reverts.
@@ -64,7 +64,8 @@ Continuously asserted across `PQMultisigWalletPOC` and `PQMultisigWalletOptimize
 | Signature malleability / re-randomized SLH-DSA sig reuse | Deduplication by `signerSlot` bitmap (`uint64`); exact 7,856-byte check |
 | Cross-chain / hard-fork / cross-wallet / cross-action replay | Dynamic `block.chainid` + `address(this)` + separate FIPS 205 `ctx` & SHA-256 typehashes |
 | Removed signer executing or approving old proposal | `signerEpoch` bump invalidates all prior-epoch proposals and signatures atomically |
-| Relayer gas-starvation under-forwarding `minGas` | Fork-agnostic post-`calldatacopy` + dynamic account/EIP-7702 warming `gas() >= minGas` guard (zero hardcoded opcode prices) |
+| Relayer starving pre-`CALL` gas via large calldata or cold/EIP-7702 targets | Fork-agnostic post-`calldatacopy` + dynamic target/EIP-7702 warming `gas() >= minPreCallGas` pre-`CALL` floor (zero hardcoded opcode prices; signers size for active fork's `CALL` + EIP-150 costs) |
+| EIP-7702 delegated EOA used as `VERIFIER` (ECDSA replacing PQ verifier) | Rejects `0xef01` verifier prefixes in constructors & Factory + pins immutable `VERIFIER_CODEHASH` checked before every verification |
 | EVM hard-fork opcode repricing (e.g., Glamsterdam EIP-8037/8038/7904) | Zero hardcoded opcode/precompile gas assumptions across all immutable contracts; all precompile/verifier/external calls forward `gas()` dynamically |
 | Relayer obfuscating calldata via negative nested ABI offsets | Full `Action` emitted directly in `ProposalCreated` / `DirectExecuted` logs |
 | Malicious target returning 100 KB+ returndata (returnbomb) | Zero-copy success return buffer + 1,024-byte capped revert bubbling |

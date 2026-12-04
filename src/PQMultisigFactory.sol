@@ -70,9 +70,18 @@ contract PQMultisigFactory {
         uint8 pauseThreshold,
         uint64 executionDelay
     ) internal view {
-        if (address(verifier) == address(0) || address(verifier).code.length == 0) {
-            revert IPQMultisigWallet.InvalidVerifier();
+        address v = address(verifier);
+        if (v == address(0)) revert IPQMultisigWallet.InvalidVerifier();
+        uint256 codeLen;
+        uint256 prefix2;
+        assembly ("memory-safe") {
+            codeLen := extcodesize(v)
+            if gt(codeLen, 1) {
+                extcodecopy(v, 0x00, 0, 2)
+                prefix2 := shr(240, mload(0x00))
+            }
         }
+        if (codeLen == 0 || prefix2 == 0xef01) revert IPQMultisigWallet.InvalidVerifier();
         uint256 count = initialSigners.length;
         if (count == 0 || count > MAX_SIGNERS) revert IPQMultisigWallet.InvalidSignerSet();
         if (threshold == 0 || threshold > count) revert IPQMultisigWallet.InvalidThreshold();

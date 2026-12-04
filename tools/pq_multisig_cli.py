@@ -48,7 +48,7 @@ CTX_MAP = {
 # Exact SHA-256 typehashes (MUST match Solidity contracts byte-for-byte)
 TYPEHASH_DOMAIN = hashlib.sha256(b"PQMultisigDomain(uint256 chainId,address wallet)").digest()
 TYPEHASH_CALL = hashlib.sha256(
-    b"CallSpec(address target,uint256 value,uint256 minGas,bytes32 dataHash)"
+    b"CallSpec(address target,uint256 value,uint256 minPreCallGas,bytes32 dataHash)"
 ).digest()
 TYPEHASH_ACTION = hashlib.sha256(
     b"Action(uint8 kind,uint256 callsLength,bytes32 callsHash,bytes32 signerA,bytes32 signerB,uint64 param)"
@@ -89,7 +89,7 @@ MAX_SIGNERS = 64
 MAX_BATCH_CALLS = 32
 MAX_EXECUTION_DELAY = 30 * 24 * 3600
 _ACTION_KEYS = frozenset({"kind", "calls", "signerA", "signerB", "param"})
-_CALL_KEYS = frozenset({"target", "value", "minGas", "data"})
+_CALL_KEYS = frozenset({"target", "value", "minPreCallGas", "data"})
 _HEX_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]*)$")
 _DEC_INT_RE = re.compile(r"^[0-9]+$")
 
@@ -358,7 +358,7 @@ def _load_action_json(path: str) -> Tuple[int, List[Tuple[str, int, int, bytes]]
         target = c["target"]
         _parse_hex(target, expected_bytes=20)
         value = _strict_int(c.get("value", 0), f"calls[{idx}].value")
-        min_gas = _strict_int(c.get("minGas", 0), f"calls[{idx}].minGas")
+        min_gas = _strict_int(c.get("minPreCallGas", 0), f"calls[{idx}].minPreCallGas")
         _u256(value)
         _u256(min_gas)
         data = _parse_hex(c.get("data", "0x"))
@@ -509,7 +509,7 @@ def _cmd_sign_action(args: argparse.Namespace) -> None:
     )
     for idx, (target, value, min_gas, data) in enumerate(calls):
         sys.stderr.write(
-            f"  call[{idx}] target={target} value={value} minGas={min_gas} "
+            f"  call[{idx}] target={target} value={value} minPreCallGas={min_gas} "
             f"dataLen={len(data)} data=0x{data.hex()}\n"
         )
 

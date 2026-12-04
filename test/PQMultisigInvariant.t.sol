@@ -202,7 +202,7 @@ contract DualWalletHandler is Test {
         calls[0] = IPQMultisigWallet.CallSpec({
             target: address(target),
             value: 0,
-            minGas: 20_000,
+            minPreCallGas: 20_000,
             data: abi.encodeCall(MockTarget.ping, (val))
         });
         IPQMultisigWallet.Action memory act = IPQMultisigWallet.Action({
@@ -221,7 +221,7 @@ contract DualWalletHandler is Test {
         calls[0] = IPQMultisigWallet.CallSpec({
             target: address(target),
             value: 0,
-            minGas: 0,
+            minPreCallGas: 0,
             data: abi.encodeCall(MockTarget.ping, (val % 1e18))
         });
         IPQMultisigWallet.Action memory act = IPQMultisigWallet.Action({
