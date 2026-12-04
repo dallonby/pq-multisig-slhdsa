@@ -1,48 +1,291 @@
-# PQMultisig — Safe & Secure by Design Post-Quantum EVM Multisig (NIST FIPS 205 SLH-DSA-SHA2-128s)
+# PQMultisig — Zero-ECDSA Post-Quantum EVM Multisig (`NIST FIPS 205 SLH-DSA-SHA2-128s`)
 
-A standalone, **zero-ECDSA** post-quantum EVM multisig wallet using **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (Stateless Hash-Based Digital Signature Algorithm, NIST Security Category 1) exclusively for authentication and access control.
+[![Gitleaks Secret Scan](https://github.com/dallonby/pq-multisig-slhdsa/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/dallonby/pq-multisig-slhdsa/actions/workflows/gitleaks.yml)
+![Standard: NIST FIPS 205](https://img.shields.io/badge/NIST-FIPS%20205%20SLH--DSA--SHA2--128s-0ea5e9)
+![Zero ECDSA](https://img.shields.io/badge/ECDSA-Zero%20ecrecover-10b981)
+![Compilers: Solar 0.3.1 + Solc 0.8.39](https://img.shields.io/badge/Compilers-Solar%200.3.1%20%7C%20Solc%200.8.39-8b5cf6)
+![YubiKey Hardware-Backed](https://img.shields.io/badge/YubiKey-RAM--Only%20PQ%20Derivation-f59e0b)
 
-Implemented in **two behaviorally identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.39 --via-ir`**, and hardened through a **5-agent adversarial red-team audit** (4 specialist subagents + independent adversarial audit), **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and stateful Foundry invariants:
+A standalone, **zero-ECDSA** post-quantum Ethereum multisig wallet built exclusively on **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (stateless hash-based signatures, formerly SPHINCS+, NIST Category 1 — relying solely on SHA-256).
 
-1. **Clean Solidity POC (Reference Spec)**:
-   - `src/poc/SLHDSASha2_128sReference.sol` — textbook, zero-assembly FIPS 205 verifier.
-   - `src/poc/PQMultisigWalletPOC.sol` — ultra-readable audit-first multisig wallet.
-2. **Heavily Assembly-Optimized Production Contracts**:
-   - `src/optimized/SLHDSASha2_128sOptimized.sol` — static <1 KB scratchpad Yul verifier (for `verifyDigest32`/core verification) with branchless direct-destination Merkle routing, single-`mstore` compressed `ADRS^c` updates, SWAR WOTS+ checksums, and fully unrolled WOTS+/FORS/XMSS hot paths (**~4.46× faster** than POC).
-   - `src/optimized/PQMultisigWalletOptimized.sol` — single-slot packed configuration + reentrancy lock, single-SSTORE proposal mutations, strict `"memory-safe"` assembly SHA-256 domain hashing, and reusable ABI buffer for external verifier calls (**~4.0× faster** than POC).
+> **Zero ECDSA / Zero `msg.sender` Trust:** `ecrecover` is completely absent. Even if a quantum computer breaks `secp256k1`, an attacker controlling any EOA holds zero permissions in this vault — relayers only pay gas.
 
-## Security-by-Design Guarantees (Red-Team Hardened)
+<p align="center">
+  <img src="assets/pq-multisig-workflow.gif" alt="PQMultisig YubiKey & Zero-ECDSA Workflow" width="900" />
+</p>
 
-See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the complete threat matrix and formal invariants:
+---
 
-- **Zero ECDSA**: `ecrecover` is absent; `msg.sender` holds zero signing or access authority. Any untrusted relayer may pay gas.
-- **Immutable Vault & Verifier Codehash Pinning**: No proxy, no upgradeability, no `delegatecall`, no `selfdestruct`, no forwarding `fallback()`. `VERIFIER` is `immutable`, rejects EIP-7702 (`0xef01`) delegated EOAs at construction/factory, and checks immutable `VERIFIER_CODEHASH` before every verification (while still fully supporting EIP-7702 delegated user wallets as call targets and relayers).
-- **Content-Addressed Proposals (`bytes32 proposalId`) + Idempotent `propose`**: Proposal IDs derive deterministically from `(domainSeparator, epoch, actionHash, deadline, salt)` rather than a shared global counter—eliminating single-signer front-running DoS on timelocked vaults. Even mempool front-running with an identical salt seamlessly degrades into an approval.
-- **Idempotent Batch Approvals & Staged Cancellation (`approveBatch` / `approveCancel` / `approveCancelBatch`)**: Scales timelocked proposal approval and cancellation up to `64-of-64` signers (1 SLH-DSA sig per tx) with mempool front-run immunity (`initialMask` idempotency and clean early exit on cancellation quorum) alongside single-tx `cancelProposal`.
-- **Hard Governance Isolation & Watchtower Integrity**: External `CALL` / `BATCH_CALL` forbid `target == address(this)` and `target == address(0)`. Governance changes (`ADD_SIGNER`, `REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_THRESHOLD`, `SET_PAUSE_THRESHOLD`, `SET_EXECUTION_DELAY`, `SET_PAUSED`) are explicitly typed with zero unused fields, and full `Action` payloads are emitted in `ProposalCreated` / `DirectExecuted` logs so watchtowers never depend on raw calldata decoding.
-- **Strict Cryptographic Domain Separation**: Distinct FIPS 205 Pure SLH-DSA `ctx` strings (`PQMultisig:v1:Proposal`, `Direct`, `Cancel`, `EmergencyPause`, `ERC1271`) + SHA-256 typehashes binding dynamic `block.chainid`, `address(this)`, `signerEpoch`, `proposalId`/nonces, `deadline`, and `actionHash`.
-- **Epoch Invalidation & Slot-Bitmask Deduplication**: Every signer-set or threshold mutation increments `signerEpoch`, atomically invalidating all prior-epoch pending proposals and signatures. Approvals deduplicate by signer slot (`uint64`), neutralizing re-randomized SLH-DSA signature reuse.
-- **Non-Brickable Emergency Pause**: `emergencyPause` halts outgoing calls and EIP-1271 immediately while keeping full-quorum governance (`REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_PAUSED(0)`) live. Always execute `REMOVE_SIGNER`/`REPLACE_SIGNER` **before** `SET_PAUSED(0)` during incident recovery.
-- **EVM Execution Hardening & Fork Resilience (Glamsterdam-Ready)**: Storage reentrancy lock, strict Checks-Effects-Interactions, all-or-nothing atomic revert, fork-agnostic post-`calldatacopy` + dynamic target/EIP-7702 account-warming `minPreCallGas` pre-`CALL` guard with **zero hardcoded opcode gas prices** (resilient to Glamsterdam EIP-8037/8038/7904/2780 repricings and L2 gas schedules), 1,024-byte capped returnbomb defense, explicit `quorumReached` flag, and OOG-reverting precompile/verifier checks.
-- **Hardened Off-Chain CLI & Secret Hygiene**: Atomic `0o600` `O_EXCL | O_NOFOLLOW` keyfile creation, mode enforcement on read, structured anti-blind-signing `sign-action` + digest subcommands, SHA-pinned Gitleaks CI scanning with SHA-256 integrity locks on allowlisted NIST ACVP vectors, and local pre-commit hook.
+## Why This Exists & Two-Tier Architecture
 
-## Quick Start
+Built in **two 100% ABI-, event-, error-, digest-, and invariant-identical tiers**, compiled and cross-verified under both Paradigm's **Solar** compiler (`solar:0.3.1`) and **`solc 0.8.39 --via-ir`**, and hardened through multi-agent adversarial red-team audits, official **NIST FIPS 205 ACVP test vectors**, differential fuzzing, and 4,096-call stateful Foundry invariants:
+
+| Component | Tier | Runtime Size (Solar) | Avg Gas (Solar) | Purpose |
+|---|---|---:|---:|---|
+| `src/poc/SLHDSASha2_128sReference.sol` | Solidity POC | 2,890 B | ~2,618k (`verifyDigest32`) | Textbook, zero-assembly FIPS 205 audit specification |
+| `src/optimized/SLHDSASha2_128sOptimized.sol` | Yul Assembly | 5,003 B | **~554k** (`verifyDigest32`) | Production verifier (~4.7× faster; <1 KB static scratchpad, unrolled WOTS+/FORS/XMSS, SWAR checksums) |
+| `src/poc/PQMultisigWalletPOC.sol` | Solidity POC | 13,979 B | ~4,986k (`propose`) | Ultra-readable reference multisig state machine |
+| `src/optimized/PQMultisigWalletOptimized.sol` | Yul Assembly | 12,545 B | **~893k** (`propose`) | Production vault (~5.6× faster; packed 1-slot config/lock, 1-SSTORE proposals, reusable verifier buffer) |
+| `src/PQMultisigFactory.sol` | CREATE2 Factory | 14,247 B | — | Deterministic deployment + full config & EIP-7702 verifier validation in `predictAddress` and `deployWallet` |
+
+---
+
+## YubiKey Hardware-Backed Post-Quantum Signing (Zero Secret Key on Disk)
+
+Current YubiKeys do not execute FIPS 205 `SLH-DSA` inside their secure element — **but `tools/pq_multisig_cli.py` uses your YubiKey as a hardware-backed post-quantum key derivation engine so your SLH-DSA `secretKey` NEVER touches disk.**
+
+At signing time, the CLI prints the complete human-readable transaction payload **first**, prompts for your **YubiKey PIN + physical touch**, derives the 48-byte FIPS 205 seed strictly in RAM via **RFC 5869 `HKDF-SHA-512`**, verifies the derived `publicKey` matches your descriptor, produces and self-verifies the 7,856-byte signature, and zeroizes temporary buffers on exit.
+
+### Two Post-Quantum-Safe YubiKey Modes
+
+| Mode | Hardware Primitive | Passphrase | Disk File (`*.yk.json`) | Best For |
+|---|---|---|---|---|
+| **`fido2` (Recommended)** | FIDO2 `hmac-secret` (**256-bit HMAC-SHA-256**, 128-bit PQ Grover strength) + PIN + touch | Optional (`--require-passphrase`) | Non-secret metadata only (`credentialId`, `salt`, `publicKey`) | Daily / cold-storage 2-of-3 across separate YubiKeys (`pip install fido2`) |
+| **`chalresp`** | OTP Slot 2 **HMAC-SHA1** + **mandatory `scrypt` passphrase** (≥12 chars, `N=32768`) | **Mandatory** (lifts 160-bit HMAC-SHA1 to full ≥128-bit PQ) | Non-secret metadata only (`slot`, `challenge`, `scryptSalt`, `publicKey`) | **Zero ECC even over local USB** + clonable spare backup YubiKey (`brew install ykman`) |
+
+> **Why we intentionally avoid PIV / `age-plugin-yubikey`:** PIV encryption wraps keys using classical P-256 / RSA, reintroducing harvest-now-decrypt-later exposure if an encrypted file is stolen. Both modes above rely purely on symmetric MACs (`HMAC-SHA-256` / `HMAC-SHA1` + `scrypt` + `HKDF-SHA-512`).
+
+**Recommended 2-of-3 hardware redundancy layout:**
+- **Signer 0:** YubiKey #1 (`--mode fido2`, PIN + touch)
+- **Signer 1:** YubiKey #2 (`--mode fido2`, PIN + touch)
+- **Signer 2:** Air-gapped offline backup (either a YubiKey #3 `--mode chalresp` or an offline encrypted `0600` keyfile)
+
+If a YubiKey is lost or damaged, the remaining 2 signers execute a `REPLACE_SIGNER` governance proposal to rotate in a new YubiKey — no single hardware device is a single point of failure.
+
+---
+
+## Getting Started
+
+### 1. Prerequisites & Local Verification
+
+- **Foundry** with **Solar `0.3.1`** (`foundryup -i nightly` or Foundry `>=1.10`) — or `solc 0.8.39` (`FOUNDRY_PROFILE=solc`)
+- **Python 3.10+** (core signer, digest engine, and `build-calldata` ABI encoder require **zero external packages**)
+- Optional for YubiKey signing:
+  - FIDO2 mode: `pip install fido2`
+  - Challenge-Response mode: `brew install ykman` (configure Slot 2 once with `ykman otp chalresp --generate --touch 2`)
+
+Clone and run the full verification suite locally:
 
 ```bash
-# 1. Build with Foundry + Solar compiler (default) or Solc 0.8.39 --via-ir
+git clone --recursive https://github.com/dallonby/pq-multisig-slhdsa.git
+cd pq-multisig-slhdsa
+
+# Build & inspect EIP-170 / EIP-3860 contract sizes (Solar 0.3.1 default & Solc 0.8.39 --via-ir)
 forge build --sizes
 FOUNDRY_PROFILE=solc forge build --sizes
 
-# 2. Run the complete test suite under BOTH Solar 0.3.1 and Solc 0.8.39 --via-ir
+# Run all 32 tests (56 on-chain NIST ACVP vectors x2, differential fuzzing,
+# adversarial regressions, and 4,096-call stateful differential invariants)
 forge test -vv --gas-limit 1000000000
 FOUNDRY_PROFILE=solc forge test -vv --gas-limit 1000000000
 
-# 3. Validate Python FIPS 205 reference against all 66 official NIST ACVP vectors
+# Validate the standalone Python FIPS 205 implementation against all 66 official NIST ACVP vectors
 python3 -O tools/verify_acvp.py
-
-# 4. Generate a fresh post-quantum keypair (atomic 0600, O_EXCL) & sign a structured Action JSON
-python3 tools/pq_multisig_cli.py keygen --out signer0.json
-python3 tools/pq_multisig_cli.py sign-action \
-  --keyfile signer0.json --action-file action.json \
-  --mode proposal --chain-id 1 --wallet 0x... --epoch 1 --deadline 1800000000 --salt 0x...
 ```
+
+---
+
+### 2. End-to-End Guide: Stash & Withdraw 1 ETH in a 2-of-3 Post-Quantum Vault
+
+> **Safety checklist before mainnet:** Run this exact workflow on a testnet (e.g. Sepolia / Hoodi) first. On mainnet, deposit a tiny `0.001 ETH` test amount and complete a full withdrawal **before** sending 1 ETH. Losing quorum (`threshold`) signers permanently locks the vault by design.
+
+#### Step 1 — Initialize Your 3 Post-Quantum Signers
+
+**Option A — YubiKey FIDO2 (Recommended, zero secret on disk):**
+```bash
+# Plug in YubiKey #1 -> creates non-secret signer0.yk.json and prints 32-byte publicKey
+python3 -O tools/pq_multisig_cli.py yubikey-init --mode fido2 --label signer0 --out signer0.yk.json
+
+# Swap to YubiKey #2
+python3 -O tools/pq_multisig_cli.py yubikey-init --mode fido2 --label signer1 --out signer1.yk.json
+
+# Signer #3 backup (YubiKey #3 via chalresp + passphrase, OR air-gapped keyfile below)
+python3 -O tools/pq_multisig_cli.py yubikey-init --mode chalresp --slot 2 --label signer2 --out signer2.yk.json
+```
+
+**Option B — Air-Gapped Plaintext Keyfiles (`0600`, `O_EXCL | O_NOFOLLOW`, zero pip deps):**
+```bash
+python3 -O tools/pq_multisig_cli.py keygen --out signer0.json
+python3 -O tools/pq_multisig_cli.py keygen --out signer1.json
+python3 -O tools/pq_multisig_cli.py keygen --out signer2.json
+```
+
+Record the three 32-byte public keys as `PK0`, `PK1`, `PK2` (and verify any YubiKey descriptor anytime with `python3 -O tools/pq_multisig_cli.py yubikey-pubkey --yubikey signer0.yk.json`).
+
+#### Step 2 — Deploy the Shared Verifier & Factory (Once per Chain)
+
+Use a Foundry encrypted keystore (`cast wallet import relayer --interactive`) — never paste raw private keys into your shell:
+
+```bash
+export RPC_URL="https://..."
+
+forge script script/Deploy.s.sol:DeployPQMultisig \
+  --rpc-url "$RPC_URL" \
+  --account relayer \
+  --broadcast
+```
+
+Save the printed `VERIFIER` (`SLHDSASha2_128sOptimized`) and `FACTORY` (`PQMultisigFactory`) addresses.
+
+#### Step 3 — Deploy Your Immutable 2-of-3 Vault
+
+Recommended cold-storage policy: `threshold = 2`, `pauseThreshold = 1`, `executionDelay = 86400` (24-hour timelock; set `0` if you prefer instant single-tx `executeDirect`):
+
+```bash
+export USER_SALT="0x$(openssl rand -hex 32)"
+
+# Preview deterministic CREATE2 address (validates signers, thresholds, delay & non-EIP-7702 verifier)
+export WALLET=$(cast call "$FACTORY" \
+  "predictAddress(address,bytes32[],uint8,uint8,uint64,bytes32)(address)" \
+  "$VERIFIER" "[$PK0,$PK1,$PK2]" 2 1 86400 "$USER_SALT" \
+  --rpc-url "$RPC_URL")
+echo "Predicted vault: $WALLET"
+
+# Deploy vault
+cast send "$FACTORY" \
+  "deployWallet(address,bytes32[],uint8,uint8,uint64,bytes32)(address)" \
+  "$VERIFIER" "[$PK0,$PK1,$PK2]" 2 1 86400 "$USER_SALT" \
+  --rpc-url "$RPC_URL" --account relayer
+
+# Verify on-chain invariants before funding
+cast call "$WALLET" "VERIFIER()(address)" --rpc-url "$RPC_URL"
+cast call "$WALLET" "VERIFIER_CODEHASH()(bytes32)" --rpc-url "$RPC_URL"
+cast call "$WALLET" "getSigners()(bytes32[])" --rpc-url "$RPC_URL"
+cast call "$WALLET" "threshold()(uint8)" --rpc-url "$RPC_URL"
+cast call "$WALLET" "executionDelay()(uint64)" --rpc-url "$RPC_URL"
+```
+
+#### Step 4 — Deposit 1 ETH
+
+Send ETH directly to `$WALLET` from any wallet, exchange, or `cast` (after testing with `0.001 ETH` first):
+
+```bash
+cast send "$WALLET" --value 1ether --rpc-url "$RPC_URL" --account relayer
+```
+
+#### Step 5 — Sign a Withdrawal Offline (Anti-Blind-Signing)
+
+Create `withdraw.json` (amounts in wei; use `"minPreCallGas": 0` for plain EOA transfers, or a live-fork pre-`CALL` gas floor for gas-sensitive contract calls):
+
+```json
+{
+  "kind": "CALL",
+  "calls": [
+    {
+      "target": "0xYOUR_DESTINATION_ADDRESS",
+      "value": "1000000000000000000",
+      "minPreCallGas": 0,
+      "data": "0x"
+    }
+  ],
+  "signerA": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "signerB": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "param": 0
+}
+```
+
+Collect **2 post-quantum signatures** offline (swap `--yubikey signer0.yk.json` for `--keyfile signer0.json` if using keyfiles). The CLI prints every field (`target`, `value`, `minPreCallGas`, `data`, `deadline`, `salt`) **before** asking you to touch your YubiKey:
+
+```bash
+export CHAIN_ID=1
+export EPOCH=$(cast call "$WALLET" "signerEpoch()(uint64)" --rpc-url "$RPC_URL")
+export DEADLINE=$(( $(date +%s) + 604800 ))   # 7 days (must exceed executionDelay!)
+export PROP_SALT="0x$(openssl rand -hex 32)"
+
+# Signer 0 (YubiKey #1):
+python3 -O tools/pq_multisig_cli.py sign-action \
+  --yubikey signer0.yk.json --action-file withdraw.json --mode proposal \
+  --chain-id "$CHAIN_ID" --wallet "$WALLET" --epoch "$EPOCH" \
+  --deadline "$DEADLINE" --salt "$PROP_SALT" > proof0.json
+
+# Signer 1 (YubiKey #2 — exact same withdraw.json, DEADLINE, and PROP_SALT):
+python3 -O tools/pq_multisig_cli.py sign-action \
+  --yubikey signer1.yk.json --action-file withdraw.json --mode proposal \
+  --chain-id "$CHAIN_ID" --wallet "$WALLET" --epoch "$EPOCH" \
+  --deadline "$DEADLINE" --salt "$PROP_SALT" > proof1.json
+```
+
+#### Step 6 — Relay Calldata with Any Untrusted EOA (`build-calldata`)
+
+`build-calldata` ABI-encodes exact transaction calldata directly from your Action + proof JSONs (no manual tuple formatting):
+
+```bash
+export PID=$(python3 -c 'import json; print(json.load(open("proof0.json"))["proposalId"])')
+
+# 1. Propose (Signer 0, ~893k gas)
+cast send "$WALLET" \
+  "$(python3 -O tools/pq_multisig_cli.py build-calldata propose \
+      --action-file withdraw.json --salt "$PROP_SALT" --deadline "$DEADLINE" --proofs proof0.json)" \
+  --rpc-url "$RPC_URL" --account relayer
+
+# 2. Approve (Signer 1, ~804k gas) -> hits 2/2 quorum & starts 24h timelock
+cast send "$WALLET" \
+  "$(python3 -O tools/pq_multisig_cli.py build-calldata approve \
+      --proposal-id "$PID" --proofs proof1.json)" \
+  --rpc-url "$RPC_URL" --account relayer
+
+# 3. After 24h timelock elapses, execute (~80k gas) -> sends 1 ETH!
+cast send "$WALLET" \
+  "$(python3 -O tools/pq_multisig_cli.py build-calldata execute-proposal \
+      --proposal-id "$PID" --action-file withdraw.json)" \
+  --rpc-url "$RPC_URL" --account relayer
+```
+
+<details>
+<summary><strong>Zero-Timelock Single-Tx Alternative (<code>executionDelay == 0</code>)</strong></summary>
+
+Sign with `--mode direct --nonce 0` on both YubiKeys, then broadcast in one transaction (~1.56M gas for 2-of-3):
+
+```bash
+cast send "$WALLET" \
+  "$(python3 -O tools/pq_multisig_cli.py build-calldata execute-direct \
+      --action-file withdraw.json --deadline "$DEADLINE" --proofs proof0.json proof1.json)" \
+  --rpc-url "$RPC_URL" --account relayer
+```
+</details>
+
+<details>
+<summary><strong>Emergency Pause & Compromised-Signer Recovery</strong></summary>
+
+1. Any `pauseThreshold` signer(s) compute `digest-pause` → `sign --context pause` → broadcast `build-calldata emergency-pause`. Outgoing `CALL`/`BATCH_CALL` and EIP-1271 halt immediately while **full-quorum post-quantum governance stays live**.
+2. **Always execute `REMOVE_SIGNER` or `REPLACE_SIGNER` BEFORE `SET_PAUSED(0)`** — removing the compromised key bumps `signerEpoch`, atomically invalidating all prior-epoch pending proposals and preventing a re-pause race.
+3. Collect fresh signatures under the new `signerEpoch` and execute `SET_PAUSED(0)`.
+</details>
+
+---
+
+## CLI Command Reference (`tools/pq_multisig_cli.py`)
+
+| Command | Purpose |
+|---|---|
+| `yubikey-init` | Initialize non-secret YubiKey descriptor (`--mode fido2` or `--mode chalresp`, zero `secretKey` on disk) |
+| `yubikey-pubkey` | Re-derive & verify 32-byte SLH-DSA public key from YubiKey descriptor |
+| `keygen` | Generate `0600` `O_EXCL \| O_NOFOLLOW` plaintext keyfile (for air-gapped backups) |
+| `sign-action` | Validate Action JSON, print full human-readable summary, and sign (`--yubikey` or `--keyfile`) |
+| `sign` / `verify` | Sign or verify any 32-byte domain digest (`proposal`, `direct`, `cancel`, `pause`, `erc1271`) |
+| `build-calldata` | Pure-stdlib ABI encoder for all 9 wallet entrypoints (`propose`, `approve`, `approve-batch`, `execute-proposal`, `approve-cancel`, `approve-cancel-batch`, `cancel-proposal`, `execute-direct`, `emergency-pause`) |
+| `domain` / `hash-action` / `digest-*` | Offline SHA-256 domain & digest calculators (100% parity with Solidity) |
+| `pack-erc1271` | Pack verified `PQMultisig:v1:ERC1271` proof JSONs into canonical `isValidSignature` bytes |
+
+---
+
+## Security-by-Design Guarantees
+
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for formal invariants (`INV-1`–`INV-9`) and the full threat matrix:
+
+- **Zero ECDSA**: `ecrecover` is absent; `msg.sender` holds zero signing or access authority. Any untrusted relayer may pay gas.
+- **Immutable Vault & Verifier Root-of-Trust Pinning**: No proxy, no upgradeability, no `delegatecall`, no `selfdestruct`, no forwarding `fallback()`. `VERIFIER` is `immutable`, rejects EIP-7702 (`0xef01`) delegated EOAs at construction/factory, and checks immutable `VERIFIER_CODEHASH` before every verification (while still fully supporting EIP-7702 delegated user wallets as call targets and relayers).
+- **Content-Addressed Proposals (`bytes32 proposalId`) + Idempotent `propose`**: Eliminates single-signer counter front-running DoS on timelocked vaults; even mempool front-running with an identical salt seamlessly degrades into an approval.
+- **Idempotent Batch Approvals & Staged Cancellation (`approveBatch`, `approveCancel`, `approveCancelBatch`)**: Scales approval and cancellation up to `64-of-64` signers with mempool front-run immunity (`initialMask` skipping + clean early exit on cancellation quorum) alongside single-tx `cancelProposal`.
+- **Hard Governance Isolation & Watchtower Integrity**: External `CALL` / `BATCH_CALL` forbid `target == address(this)` and `target == address(0)`. Governance changes are explicitly typed with zero unused fields, and full `Action` payloads emit in `ProposalCreated` / `DirectExecuted` logs.
+- **Strict Cryptographic Domain Separation**: Distinct FIPS 205 Pure SLH-DSA `ctx` strings (`PQMultisig:v1:Proposal`, `Direct`, `Cancel`, `EmergencyPause`, `ERC1271`) + SHA-256 typehashes binding dynamic `block.chainid`, `address(this)`, `signerEpoch`, `proposalId`/nonces, `deadline`, and `actionHash`.
+- **Epoch Invalidation & Slot-Bitmask Deduplication**: Every signer-set or threshold mutation increments `signerEpoch`, invalidating all prior-epoch pending proposals and signatures; approvals deduplicate by signer slot (`uint64`).
+- **Non-Brickable Emergency Pause**: `emergencyPause` halts outgoing calls and EIP-1271 immediately while keeping full-quorum post-quantum governance (`REMOVE_SIGNER`, `REPLACE_SIGNER`, `SET_PAUSED(0)`) live.
+- **EVM Execution Hardening & Glamsterdam Fork Resilience**: Storage reentrancy lock, strict CEI, all-or-nothing atomicity, fork-agnostic post-`calldatacopy` + dynamic target/EIP-7702 account-warming `minPreCallGas` pre-`CALL` guard with **zero hardcoded opcode gas prices** (resilient to Glamsterdam EIP-8037/8038/7904/2780 repricings and L2s), 1,024-byte capped returnbomb defense, explicit `quorumReached` flag, and OOG-reverting precompile/verifier checks.
+- **Hardened Off-Chain Tooling & Secret Hygiene**: RAM-only YubiKey derivation, TOCTOU-free `O_NOFOLLOW | O_NONBLOCK` + `fstat(fd)` keyfile handling, strict Action JSON schema validation, SHA-pinned Gitleaks CI with full-history git blob OID locks on allowlisted NIST ACVP vectors, and local pre-commit hook.
+
+---
+
+## License
+
+MIT
