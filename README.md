@@ -6,7 +6,7 @@
 ![Compilers: Solar 0.3.1 + Solc 0.8.39](https://img.shields.io/badge/Compilers-Solar%200.3.1%20%7C%20Solc%200.8.39-8b5cf6)
 ![YubiKey Hardware-Backed](https://img.shields.io/badge/YubiKey-RAM--Only%20PQ%20Derivation-f59e0b)
 [![Base Mainnet: Verified](https://img.shields.io/badge/Base%20Mainnet-Verified%20on%20Basescan%20%26%20Sourcify-0052ff)](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
-[![Ethereum Mainnet: Live](https://img.shields.io/badge/Ethereum%20Mainnet-Live%20%26%20Sourcify%20Verified-627eea)](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
+[![Ethereum Mainnet: Verified](https://img.shields.io/badge/Ethereum%20Mainnet-Verified%20on%20Etherscan%20%26%20Sourcify-627eea)](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code)
 
 A standalone, **zero-ECDSA** post-quantum Ethereum multisig wallet built exclusively on **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (stateless hash-based signatures, formerly SPHINCS+, NIST Category 1 — relying solely on SHA-256).
 
@@ -38,7 +38,7 @@ Both `SLHDSASha2_128sOptimized` and `PQMultisigFactory` are **100% stateless, im
 
 | Network | Chain ID | `SLHDSASha2_128sOptimized` (`VERIFIER`) | `PQMultisigFactory` (`FACTORY`) | Verification |
 |---|---:|---|---|---|
-| **Ethereum Mainnet** | `1` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://etherscan.io/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/1/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/1/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) · [Etherscan](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) |
+| **Ethereum Mainnet** | `1` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://etherscan.io/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Etherscan Verified** ([Verifier](https://etherscan.io/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Factory](https://etherscan.io/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code)) · **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/1/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/1/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) |
 | **Base Mainnet** | `8453` | [`0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A`](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) | [`0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5`](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code) | **Basescan Verified** ([Verifier](https://basescan.org/address/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A#code) · [Factory](https://basescan.org/address/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5#code)) · **Sourcify Exact Match** ([Verifier](https://repo.sourcify.dev/8453/0xc9e9D7Ce75359d1c338806a5DCd14f110c3e478A) · [Factory](https://repo.sourcify.dev/8453/0xF3D6612a463C79AdA1e6669EcDA7943FD641E0D5)) |
 
 - **Canonical `VERIFIER_CODEHASH` (`solc 0.8.39 --via-ir`)**: `0xdf6137ce4331c57999b1e67172199fa41beb0e4e537c60ea8904829e13d46ac2`
